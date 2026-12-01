@@ -36,7 +36,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       initConnection();
     }
     updateUnreadBadgeFromAPI();
-  } else if (alarm.name.startsWith('reminder_')) {
+  } else if (alarm.name.startsWith('reminder_') || alarm.name.startsWith('rem_')) {
     showReminderAlarmNotification(alarm.name);
   }
 });
@@ -492,7 +492,7 @@ function showNotification(msg, accountId) {
 }
 
 // Listen for clicks on the notification cards
-chrome.notifications.onClicked.addListener((notificationId) => {
+chrome.notifications.onClicked.addListener(async (notificationId) => {
   if (notificationId.startsWith('chatwoot_conv_') || notificationId.startsWith('alarm_conv_')) {
     const parts = notificationId.split('_');
     const accountId = parts[2];
@@ -500,20 +500,44 @@ chrome.notifications.onClicked.addListener((notificationId) => {
 
     openConversationInWindow(conversationId, 'Cliente', accountId, '');
     chrome.notifications.clear(notificationId);
+  } else if (notificationId.startsWith('alarm_contact_')) {
+    const parts = notificationId.split('_');
+    const accountId = parts[2];
+    const contactId = parts[3];
+    chrome.notifications.clear(notificationId);
+    try {
+      const savedConfig = await getSettingsFromStorage();
+      if (savedConfig?.url && savedConfig?.token && accountId && contactId) {
+        const res = await fetch(`${savedConfig.url}/api/v1/accounts/${accountId}/contacts/${contactId}/conversations`, {
+          headers: { 'Content-Type': 'application/json', 'api_access_token': savedConfig.token }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const convs = Array.isArray(data?.payload) ? data.payload : [];
+          if (convs.length > 0) {
+            const active = convs.find(c => c.status === 'open' || c.status === 'pending') || convs[0];
+            openConversationInWindow(active.id, 'Cliente', accountId, active.inbox_id || '');
+            return;
+          }
+        }
+      }
+    } catch (_) {}
   }
 });
 
 async function showReminderAlarmNotification(reminderId) {
   // Fetch the reminder from storage
   const list = await getRemindersFromStorage();
-  const reminder = list.find(item => item.id === reminderId);
-  
-  if (reminder) {
+  const reminder = list.find(item => item && String(item.id) === String(reminderId));
+
+  if (reminder && !reminder.isCompleted) {
     // Build notification
-    const notificationId = `alarm_conv_${reminder.accountId}_${reminder.conversationId}`;
+    const notificationId = reminder.conversationId
+      ? `alarm_conv_${reminder.accountId}_${reminder.conversationId}`
+      : `alarm_contact_${reminder.accountId}_${reminder.contactId}`;
     const title = `Lembrete: Responder ${reminder.contactName}`;
-    const message = reminder.notes 
-      ? `${reminder.title}\nNotas: ${reminder.notes}` 
+    const message = reminder.notes
+      ? `${reminder.title}\nNotas: ${reminder.notes}`
       : `${reminder.title}`;
 
     chrome.notifications.create(notificationId, {
@@ -532,7 +556,7 @@ function syncAlarms(reminders) {
   chrome.alarms.getAll((currentAlarms) => {
     const alarmMap = new Map();
     currentAlarms.forEach(alarm => {
-      if (alarm.name.startsWith('reminder_')) {
+      if (alarm.name.startsWith('reminder_') || alarm.name.startsWith('rem_')) {
         alarmMap.set(alarm.name, alarm);
       }
     });
@@ -541,7 +565,7 @@ function syncAlarms(reminders) {
     const activeReminderIds = new Set();
 
     reminders.forEach(reminder => {
-      if (reminder.alarmTime && reminder.alarmTime > now) {
+      if (!reminder.isCompleted && reminder.alarmTime && reminder.alarmTime > now) {
         activeReminderIds.add(reminder.id);
         const existingAlarm = alarmMap.get(reminder.id);
         if (!existingAlarm) {
@@ -625,7 +649,7 @@ async function updateUnreadBadgeFromAPI() {
     chrome.action.setBadgeText({ text: totalUnread > 0 ? String(totalUnread) : '' });
     chrome.action.setBadgeBackgroundColor({ color: '#FF3B30' });
   } catch (err) {
-    console.error('[Chatwoot Helper] Error updating unread badge from API:', err);
+    console.warn('[Chatwoot Helper] Temporary failure updating unread badge from API:', err?.message || err);
   }
 }
 

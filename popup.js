@@ -25,6 +25,8 @@ let cachedReminders = [];
 // Conversations state
 let activeChatFilter = 'progress';
 let activeSearchCategoryTab = 'all'; // 'all', 'contacts', 'conversations', 'messages'
+let selectedInboxFilterId = null; // null = Todas as Caixas (matching Flutter app)
+let forwardSelectedInboxId = null; // null = Todas as Caixas no modal de encaminhar
 let currentActiveChat = null;
 let chatPollInterval = null;
 let fetchedConversations = [];  // Active tab conversations (open or resolved depending on filter)
@@ -53,12 +55,52 @@ let isBulkRunning = false;
 let isBulkPaused = false;
 let isBulkCancelled = false;
 
+// Forwarding Message state
+let currentMessageToForward = null;
+let forwardTargetConversations = [];
+
+// Native Sound Assets (matching Flutter app)
+const APP_SOUNDS = {
+  notification: chrome.runtime.getURL('sounds/chatwoot_notification.wav'),
+  receive: chrome.runtime.getURL('sounds/message_receive.wav'),
+  send: chrome.runtime.getURL('sounds/message_send.wav')
+};
+
+function playAppSound(type = 'notification') {
+  try {
+    const src = APP_SOUNDS[type] || APP_SOUNDS.notification;
+    const audio = new Audio(src);
+    audio.volume = 0.85;
+    audio.play().catch(err => {
+      // Audio playback might be restricted by browser before user interaction
+      console.warn('[Audio] Autoplay blocked or failed:', err);
+    });
+  } catch (err) {
+    console.warn('[Audio] Failed to initialize audio sound:', err);
+  }
+}
+
 // DOM SELECTORS
 const elements = {
   // Tabs
   tabButtons: document.querySelectorAll('.tab-btn'),
   tabPanes: document.querySelectorAll('.tab-pane'),
   apiStatus: document.getElementById('api-status'),
+
+  // Inbox Pill & Popover (matching Flutter app)
+  btnInboxPill: document.getElementById('btn-inbox-pill'),
+  inboxPillText: document.getElementById('inbox-pill-text'),
+  inboxDropdownPopover: document.getElementById('inbox-dropdown-popover'),
+  inboxDropdownList: document.getElementById('inbox-dropdown-list'),
+  btnInboxActiveChip: document.getElementById('btn-inbox-active-chip'),
+  inboxChipLabel: document.getElementById('inbox-chip-label'),
+
+  // Forward Modal
+  forwardModal: document.getElementById('forward-modal'),
+  forwardSearchInput: document.getElementById('forward-search-input'),
+  forwardInboxFilterChips: document.getElementById('forward-inbox-filter-chips'),
+  forwardConversationsList: document.getElementById('forward-conversations-list'),
+  btnForwardModalClose: document.getElementById('btn-forward-modal-close'),
   
   // Mentions Filter
   btnFilterMentions: document.getElementById('btn-filter-mentions'),
@@ -138,6 +180,12 @@ const elements = {
   bulkDelayMax: document.getElementById('bulk-delay-max'),
   bulkBatchPause: document.getElementById('bulk-batch-pause'),
   bulkExecutionArea: document.getElementById('bulk-execution-area'),
+  bulkRunningNotice: document.getElementById('bulk-running-notice'),
+  bulkActiveSummary: document.getElementById('bulk-active-summary'),
+  bulkSummaryContactsChip: document.getElementById('bulk-summary-contacts-chip'),
+  bulkSummaryInboxChip: document.getElementById('bulk-summary-inbox-chip'),
+  bulkSummarySpeedChip: document.getElementById('bulk-summary-speed-chip'),
+  bulkConfigCard: document.getElementById('bulk-config-card'),
   bulkProgressLabel: document.getElementById('bulk-progress-label'),
   bulkTimerLabel: document.getElementById('bulk-timer-label'),
   bulkProgressFill: document.getElementById('bulk-progress-fill'),
@@ -145,6 +193,7 @@ const elements = {
   btnStartBulk: document.getElementById('btn-start-bulk'),
   btnPauseBulk: document.getElementById('btn-pause-bulk'),
   btnCancelBulk: document.getElementById('btn-cancel-bulk'),
+  btnNewBulkJob: document.getElementById('btn-new-bulk-job'),
   
   // Tab: Login
   loginForm: document.getElementById('login-form'),
@@ -307,6 +356,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupContactNameEditing();
     setupAttachContactModal();
     setupContextMenuHandlers();
+    setupForwardModalHandlers();
     setupBulkMessaging();
     if (typeof setupNewChatContactSearch === 'function') {
       setupNewChatContactSearch();
@@ -409,6 +459,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const inFetched = fetchedConversations.find(c => c && c.id == convId);
 
         if (message.action === 'newMessageReceivedInActiveChat') {
+          playAppSound('receive');
           if (convInCache) convInCache.unread_count = 0;
           if (inFetched) inFetched.unread_count = 0;
           
@@ -423,6 +474,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           updateUnreadBadgeLocal();
           filterAndRenderConversations();
         } else if (message.action === 'newMessageReceived') {
+          playAppSound('notification');
           if (convInCache) {
             convInCache.unread_count = (convInCache.unread_count || 0) + 1;
             if (inFetched) inFetched.unread_count = convInCache.unread_count;
@@ -432,6 +484,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             loadConversations();
           }
         } else if (message.action === 'messageSentByAgent') {
+          playAppSound('send');
           const updateConv = (arr) => {
             const conversation = arr.find(c => c && c.id == message.conversationId);
             if (conversation) {
@@ -523,15 +576,41 @@ document.addEventListener('DOMContentLoaded', async () => {
       console.warn('loadSettings error:', err);
     }
 
+    const isAutostartBulk = urlParams.get('autostartBulk') === '1';
+
     if (config.url && config.token) {
       chatwootFetch('/api/v1/profile').then(profile => {
         if (profile) {
           currentUserProfile = profile;
           currentUserId = profile.id;
+          currentUserNameCache = profile.name || profile.available_name || 'Agente';
+          if (!currentAccountId) {
+            currentAccountId = config.defaultAccount || (profile.accounts && profile.accounts[0] ? String(profile.accounts[0].id) : '');
+          }
           loadUserMentions(false).catch(() => {});
+          syncRemindersFromChatwoot().then(() => {
+            updateChatReminderButtonState();
+            filterAndRenderConversations();
+            loadReminders(elements.searchInput?.value || '');
+          }).catch(() => {});
         }
       }).catch(err => console.warn('Could not load profile on init:', err));
-      restoreNavigationState();
+
+      if (isAutostartBulk) {
+        switchTab('new-chat');
+        const subtabBtns = document.querySelectorAll('.sub-tab-btn');
+        subtabBtns.forEach(btn => {
+          if (btn.getAttribute('data-subtab') === 'bulk') {
+            btn.classList.add('active');
+          } else {
+            btn.classList.remove('active');
+          }
+        });
+        if (elements.subpaneIndividual) elements.subpaneIndividual.classList.add('hidden');
+        if (elements.subpaneBulk) elements.subpaneBulk.classList.remove('hidden');
+      } else {
+        restoreNavigationState();
+      }
     } else {
       showLoginScreen();
     }
@@ -539,6 +618,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Check active tab and load reminders
     checkActiveTab().catch(err => console.warn('checkActiveTab error:', err));
     loadReminders();
+
+    // Autostart bulk messaging immediately if launched from popup delegation
+    if (isAutostartBulk) {
+      chrome.storage.local.get(['pendingBulkExecution'], (res) => {
+        if (res.pendingBulkExecution) {
+          const state = res.pendingBulkExecution;
+          chrome.storage.local.remove(['pendingBulkExecution']);
+          restoreAndStartBulkExecution(state);
+        }
+      });
+    }
 
   } catch (err) {
     console.error('Critical initialization error in DOMContentLoaded:', err);
@@ -579,13 +669,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Conversations filters setup
   const filterChips = document.querySelectorAll('.chats-filter-bar .filter-chip');
   filterChips.forEach(chip => {
+    if (chip.id === 'btn-inbox-active-chip') return;
     chip.addEventListener('click', () => {
-      filterChips.forEach(c => c.classList.remove('active'));
+      filterChips.forEach(c => {
+        if (c.id !== 'btn-inbox-active-chip') c.classList.remove('active');
+      });
       chip.classList.add('active');
       activeChatFilter = chip.getAttribute('data-filter');
       loadConversations();
     });
   });
+
+  // Setup Flutter-style Inbox selector pill and popover
+  setupInboxSelectorPillHandlers();
 
   // Conversations search input
   if (elements.chatsSearchInput) {
@@ -705,6 +801,49 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (btnExportCsv) {
     btnExportCsv.addEventListener('click', exportRemindersToCSV);
   }
+
+  // Sync reminders with Chatwoot contacts
+  const btnSyncReminders = document.getElementById('btn-sync-reminders');
+  if (btnSyncReminders) {
+    btnSyncReminders.addEventListener('click', async () => {
+      btnSyncReminders.disabled = true;
+      btnSyncReminders.classList.add('spinning');
+      try {
+        await syncRemindersFromChatwoot();
+        await loadReminders(elements.searchInput?.value || '');
+        showToast('Lembretes sincronizados com o Chatwoot!', 'success');
+      } finally {
+        btnSyncReminders.disabled = false;
+        btnSyncReminders.classList.remove('spinning');
+      }
+    });
+  }
+
+  // Cancel editing/creating reminder form
+  const btnCancelReminderForm = document.getElementById('btn-cancel-reminder-form');
+  if (btnCancelReminderForm) {
+    btnCancelReminderForm.addEventListener('click', () => {
+      editingReminderId = null;
+      const quickReminderSection = document.getElementById('quick-reminder-section');
+      if (quickReminderSection) quickReminderSection.classList.add('hidden');
+    });
+  }
+
+  // Send filtered reminders contacts directly to Bulk Sender
+  const btnBulkFromReminders = document.getElementById('btn-bulk-from-reminders');
+  if (btnBulkFromReminders) {
+    btnBulkFromReminders.addEventListener('click', sendFilteredRemindersToBulk);
+  }
+
+  // Visibility filter buttons (Todos / Meus / Equipe)
+  document.querySelectorAll('.reminder-vis-filter').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.reminder-vis-filter').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      activeReminderVisibilityFilter = btn.getAttribute('data-vis') || 'all';
+      loadReminders(elements.searchInput?.value || '');
+    });
+  });
 
   const btnReminderBackToChat = document.getElementById('btn-reminder-back-to-chat');
   if (btnReminderBackToChat) {
@@ -1542,7 +1681,7 @@ function switchTab(tabId) {
   } else if (tabId === 'mentions') {
     loadUserMentions();
   } else if (tabId === 'reminders') {
-    loadReminders();
+    loadReminders(elements.searchInput?.value || '', true);
   } else if (tabId === 'reports') {
     loadReportsDashboard();
   } else if (tabId === 'new-chat') {
@@ -2130,23 +2269,32 @@ async function populateAccountsAndInboxes() {
     
     elements.settingsDefaultAccount.innerHTML = accOptions;
     elements.newChatAccount.innerHTML = accOptions;
-    if (elements.bulkChatAccount) elements.bulkChatAccount.innerHTML = accOptions;
+
+    const isAutostartBulkMode = new URLSearchParams(window.location.search).get('autostartBulk') === '1';
+    if (!isBulkRunning && !isAutostartBulkMode) {
+      if (elements.bulkChatAccount) elements.bulkChatAccount.innerHTML = accOptions;
+    }
 
     // Pre-select saved default
     if (config.defaultAccount) {
       elements.settingsDefaultAccount.value = config.defaultAccount;
       elements.newChatAccount.value = config.defaultAccount;
-      if (elements.bulkChatAccount) elements.bulkChatAccount.value = config.defaultAccount;
       
       // Load inboxes for default account
       await loadInboxesDropdown(config.defaultAccount, 'settings-default-inbox', config.defaultInbox);
       await loadInboxesDropdown(config.defaultAccount, 'new-chat-inbox', config.defaultInbox);
-      await loadInboxesDropdown(config.defaultAccount, 'bulk-chat-inbox', config.defaultInbox);
+
+      if (!isBulkRunning && !isAutostartBulkMode) {
+        if (elements.bulkChatAccount) elements.bulkChatAccount.value = config.defaultAccount;
+        await loadInboxesDropdown(config.defaultAccount, 'bulk-chat-inbox', config.defaultInbox);
+      }
     } else if (selectSingleAccount && selectedAccId) {
       // Auto-load inboxes if there's only one account
       await loadInboxesDropdown(selectedAccId, 'settings-default-inbox', config.defaultInbox);
       await loadInboxesDropdown(selectedAccId, 'new-chat-inbox', config.defaultInbox);
-      await loadInboxesDropdown(selectedAccId, 'bulk-chat-inbox', config.defaultInbox);
+      if (!isBulkRunning && !isAutostartBulkMode) {
+        await loadInboxesDropdown(selectedAccId, 'bulk-chat-inbox', config.defaultInbox);
+      }
     }
 
     // Connect New Chat Account change listener
@@ -2456,20 +2604,418 @@ function renderTags() {
   });
 }
 
-// SAVE CURRENT CONVERSATION SUBMIT
+// =========================================================================
+// CHATWOOT CONTACT-LINKED REMINDERS SYNC (APP ANDROID <-> EXTENSÃO CHROME)
+// =========================================================================
+const CW_REMINDER_INDEX_LABEL = 'cw-lembrete';
+const CW_REMINDER_ATTR_KEY = 'cw_reminders';
+let activeReminderVisibilityFilter = 'all'; // 'all' | 'private' | 'shared'
+let lastFilteredReminders = [];
+let editingReminderId = null;
+let currentUserNameCache = '';
+
+async function ensureCurrentUserProfile() {
+  if (currentUserId && currentUserNameCache && currentAccountId) {
+    return { id: currentUserId, name: currentUserNameCache, accountId: currentAccountId };
+  }
+  try {
+    const profile = await chatwootFetch('/api/v1/profile');
+    if (profile && profile.id) {
+      currentUserId = profile.id;
+      currentUserNameCache = profile.name || profile.available_name || 'Agente';
+      if (!currentAccountId) {
+        currentAccountId = config.defaultAccount || (profile.accounts && profile.accounts[0] ? String(profile.accounts[0].id) : '');
+      }
+    }
+  } catch (_) {}
+  return { id: currentUserId || 0, name: currentUserNameCache || 'Agente', accountId: currentAccountId || config.defaultAccount || '' };
+}
+
+function decodeContactRemindersAttr(contactObj) {
+  const candidates = [
+    contactObj?.custom_attributes?.[CW_REMINDER_ATTR_KEY],
+    contactObj?.additional_attributes?.[CW_REMINDER_ATTR_KEY]
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    } catch (_) {}
+  }
+  return [];
+}
+
+async function ensureReminderLabelExistsInAccount(accId) {
+  try {
+    const res = await chatwootFetch(`/api/v1/accounts/${accId}/labels`);
+    const list = Array.isArray(res?.payload) ? res.payload : (Array.isArray(res) ? res : []);
+    const exists = list.some(l => String(l?.title || l?.name || '').toLowerCase() === CW_REMINDER_INDEX_LABEL);
+    if (!exists) {
+      await chatwootFetch(`/api/v1/accounts/${accId}/labels`, {
+        method: 'POST',
+        body: JSON.stringify({
+          title: CW_REMINDER_INDEX_LABEL,
+          description: 'Índice automático de lembretes (Chatwoot Helper)',
+          color: '#38BDF8',
+          show_on_sidebar: false
+        })
+      });
+    }
+  } catch (_) {}
+}
+
+async function syncRemindersFromChatwoot() {
+  if (!config.url || !config.token) return cachedReminders;
+  const user = await ensureCurrentUserProfile();
+  const accId = currentAccountId || config.defaultAccount || user.accountId;
+  if (!accId) return cachedReminders;
+
+  const seenContactIds = new Set();
+  const contacts = [];
+
+  // 1. Tentativa principal: POST /contacts/filter com schema completo Chatwoot v2/v3/v4
+  for (let page = 1; page <= 20; page++) {
+    try {
+      const res = await chatwootFetch(`/api/v1/accounts/${accId}/contacts/filter?page=${page}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          payload: [
+            {
+              attribute_key: 'labels',
+              attribute_model: 'standard',
+              filter_operator: 'equal_to',
+              values: [CW_REMINDER_INDEX_LABEL],
+              query_operator: null,
+              custom_attribute_type: ''
+            }
+          ]
+        })
+      });
+      const payload = res?.payload || (Array.isArray(res) ? res : []);
+      if (!Array.isArray(payload) || payload.length === 0) break;
+      let added = 0;
+      payload.forEach(c => {
+        if (c && c.id && !seenContactIds.has(c.id)) {
+          seenContactIds.add(c.id);
+          contacts.push(c);
+          added++;
+        }
+      });
+      if (payload.length < 15 || added === 0) break;
+    } catch (_) {
+      break;
+    }
+  }
+
+  // 2. Fallback: GET /contacts?labels[]=cw-lembrete caso /contacts/filter não retorne
+  if (contacts.length === 0) {
+    for (let page = 1; page <= 20; page++) {
+      try {
+        const res = await chatwootFetch(`/api/v1/accounts/${accId}/contacts?labels[]=${encodeURIComponent(CW_REMINDER_INDEX_LABEL)}&page=${page}`);
+        const payload = res?.payload || (Array.isArray(res) ? res : []);
+        if (!Array.isArray(payload) || payload.length === 0) break;
+        let added = 0;
+        payload.forEach(c => {
+          if (c && c.id && !seenContactIds.has(c.id)) {
+            seenContactIds.add(c.id);
+            contacts.push(c);
+            added++;
+          }
+        });
+        if (payload.length < 15 || added === 0) break;
+      } catch (_) {
+        break;
+      }
+    }
+  }
+
+  const synced = [];
+  contacts.forEach(contact => {
+    const rawList = decodeContactRemindersAttr(contact);
+    const rawContactLabels = contact.labels || contact.label_list || [];
+    const contactLabels = Array.isArray(rawContactLabels)
+      ? rawContactLabels.filter(l => String(l).toLowerCase() !== CW_REMINDER_INDEX_LABEL)
+      : [];
+
+    rawList.forEach(item => {
+      if (!item || !item.id) return;
+      const visibility = item.visibility === 'shared' ? 'shared' : 'private';
+      const createdById = Number(item.createdById || 0);
+      const isVisible = visibility === 'shared' || !createdById || !user.id || createdById === Number(user.id);
+      if (!isVisible) return;
+
+      const hasAlarm = item.hasAlarm !== false && Boolean(item.reminderDate || item.alarmTime);
+      const alarmMs = hasAlarm
+        ? (item.reminderDate ? new Date(item.reminderDate).getTime() : Number(item.alarmTime))
+        : null;
+
+      synced.push({
+        id: String(item.id),
+        accountId: String(accId),
+        conversationId: String(item.conversationId || ''),
+        inboxId: String(item.inboxId || ''),
+        contactId: String(contact.id),
+        contactName: contact.name || 'Cliente',
+        contactPhone: contact.phone_number || '',
+        contactEmail: contact.email || '',
+        contactLabels: contactLabels,
+        title: item.title || 'Lembrete',
+        notes: item.description || item.notes || '',
+        tags: Array.isArray(item.labels) ? item.labels : (Array.isArray(item.tags) ? item.tags : []),
+        visibility: visibility,
+        createdById: createdById,
+        createdByName: item.createdByName || '',
+        isCompleted: Boolean(item.isCompleted),
+        hasAlarm: hasAlarm && alarmMs !== null && !isNaN(alarmMs),
+        alarmTime: (hasAlarm && alarmMs !== null && !isNaN(alarmMs)) ? alarmMs : null,
+        reminderDate: (hasAlarm && alarmMs !== null && !isNaN(alarmMs)) ? new Date(alarmMs).toISOString() : null,
+        savedAt: item.updatedAt ? new Date(item.updatedAt).getTime() : Date.now(),
+        source: 'chatwoot'
+      });
+    });
+  });
+
+  // Atualiza cache local (sem depender de conta Google) e sincroniza alarmes nativos do navegador
+  cachedReminders = synced;
+  await new Promise((resolve) => chrome.storage.local.set({ chatwootReminders: synced }, resolve));
+
+  // Sincroniza chrome.alarms
+  synced.forEach(rem => {
+    if (!rem.isCompleted && rem.alarmTime && rem.alarmTime > Date.now()) {
+      chrome.alarms.create(rem.id, { when: rem.alarmTime });
+    } else {
+      chrome.alarms.clear(rem.id);
+    }
+  });
+
+  return synced;
+}
+
+async function resolveContactIdForCurrentTab() {
+  if (currentTabInfo.contactId) return Number(currentTabInfo.contactId);
+  const accId = currentTabInfo.accountId || currentAccountId || config.defaultAccount;
+  if (currentTabInfo.conversationId && accId) {
+    try {
+      const conv = await chatwootFetch(`/api/v1/accounts/${accId}/conversations/${currentTabInfo.conversationId}`);
+      const cid = conv?.meta?.sender?.id || conv?.sender?.id;
+      if (cid) {
+        currentTabInfo.contactId = cid;
+        if (!currentTabInfo.contactPhone) {
+          currentTabInfo.contactPhone = conv?.meta?.sender?.phone_number || conv?.sender?.phone_number || '';
+        }
+        return Number(cid);
+      }
+    } catch (_) {}
+  }
+  if (currentTabInfo.contactPhone && accId) {
+    try {
+      const res = await chatwootFetch(`/api/v1/accounts/${accId}/contacts/search?q=${encodeURIComponent(currentTabInfo.contactPhone)}`);
+      const first = res?.payload?.[0];
+      if (first?.id) return Number(first.id);
+    } catch (_) {}
+  }
+  return 0;
+}
+
+async function saveReminderToChatwootContact(reminderObj) {
+  const accId = reminderObj.accountId || currentAccountId || config.defaultAccount;
+  const contactId = Number(reminderObj.contactId || 0);
+  if (!accId || !contactId) return false;
+
+  // Read-Modify-Write para preservar atributos do contato e lembretes privados de outros agentes
+  const contactRes = await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}`);
+  const contact = contactRes?.payload || contactRes;
+  if (!contact || !contact.id) return false;
+
+  const existingAdditional = (contact.additional_attributes && typeof contact.additional_attributes === 'object')
+    ? { ...contact.additional_attributes }
+    : {};
+  const existingCustom = (contact.custom_attributes && typeof contact.custom_attributes === 'object')
+    ? { ...contact.custom_attributes }
+    : {};
+  const rawList = decodeContactRemindersAttr(contact);
+
+  const hasAlarm = Boolean(reminderObj.hasAlarm && (reminderObj.reminderDate || reminderObj.alarmTime));
+  const payloadItem = {
+    id: String(reminderObj.id),
+    title: reminderObj.title,
+    description: reminderObj.notes || '',
+    labels: Array.isArray(reminderObj.tags) ? reminderObj.tags : [],
+    hasAlarm: hasAlarm,
+    reminderDate: hasAlarm ? (reminderObj.reminderDate || new Date(reminderObj.alarmTime).toISOString()) : null,
+    visibility: reminderObj.visibility === 'shared' ? 'shared' : 'private',
+    createdById: Number(reminderObj.createdById || 0),
+    createdByName: reminderObj.createdByName || '',
+    isCompleted: Boolean(reminderObj.isCompleted),
+    completedAt: reminderObj.isCompleted ? new Date().toISOString() : null,
+    createdAt: reminderObj.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+
+  const idx = rawList.findIndex(r => String(r.id) === String(payloadItem.id));
+  if (idx >= 0) {
+    rawList[idx] = payloadItem;
+  } else {
+    rawList.push(payloadItem);
+  }
+
+  const encoded = JSON.stringify(rawList);
+  existingCustom[CW_REMINDER_ATTR_KEY] = encoded;
+  existingAdditional[CW_REMINDER_ATTR_KEY] = encoded;
+
+  await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      custom_attributes: existingCustom,
+      additional_attributes: existingAdditional
+    })
+  });
+
+  // Garante a label técnica de índice 'cw-lembrete' na conta e no contato sem sobrescrever labels anteriores
+  try {
+    await ensureReminderLabelExistsInAccount(accId);
+    const labelsRes = await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}/labels`);
+    const existingLabels = Array.isArray(labelsRes?.payload) ? labelsRes.payload : [];
+    if (!existingLabels.some(l => String(l).toLowerCase() === CW_REMINDER_INDEX_LABEL)) {
+      await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}/labels`, {
+        method: 'POST',
+        body: JSON.stringify({ labels: [...existingLabels, CW_REMINDER_INDEX_LABEL] })
+      });
+    }
+  } catch (_) {}
+
+  return true;
+}
+
+async function deleteReminderFromChatwootContact(reminderObj) {
+  const accId = reminderObj?.accountId || currentAccountId || config.defaultAccount;
+  const contactId = Number(reminderObj?.contactId || 0);
+  if (!accId || !contactId) return false;
+
+  const contactRes = await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}`);
+  const contact = contactRes?.payload || contactRes;
+  if (!contact || !contact.id) return false;
+
+  const existingAdditional = (contact.additional_attributes && typeof contact.additional_attributes === 'object')
+    ? { ...contact.additional_attributes }
+    : {};
+  const existingCustom = (contact.custom_attributes && typeof contact.custom_attributes === 'object')
+    ? { ...contact.custom_attributes }
+    : {};
+  const rawList = decodeContactRemindersAttr(contact).filter(r => String(r.id) !== String(reminderObj.id));
+
+  const nextVal = rawList.length > 0 ? JSON.stringify(rawList) : '';
+  existingCustom[CW_REMINDER_ATTR_KEY] = nextVal;
+  existingAdditional[CW_REMINDER_ATTR_KEY] = nextVal;
+
+  await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      custom_attributes: existingCustom,
+      additional_attributes: existingAdditional
+    })
+  });
+
+  if (rawList.length === 0) {
+    try {
+      const labelsRes = await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}/labels`);
+      const existingLabels = Array.isArray(labelsRes?.payload) ? labelsRes.payload : [];
+      const cleaned = existingLabels.filter(l => String(l).toLowerCase() !== CW_REMINDER_INDEX_LABEL);
+      if (cleaned.length !== existingLabels.length) {
+        await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${contactId}/labels`, {
+          method: 'POST',
+          body: JSON.stringify({ labels: cleaned })
+        });
+      }
+    } catch (_) {}
+  }
+
+  return true;
+}
+
+async function openContactLatestConversation(item) {
+  const accId = item.accountId || currentAccountId || config.defaultAccount;
+  if (item.contactId && accId) {
+    try {
+      const res = await chatwootFetch(`/api/v1/accounts/${accId}/contacts/${item.contactId}/conversations`);
+      const convs = Array.isArray(res?.payload) ? res.payload : [];
+      if (convs.length > 0) {
+        const active = convs.find(c => c.status === 'open' || c.status === 'pending') || convs[0];
+        openConversationInWindow(active.id, item.contactName, accId, active.inbox_id || item.inboxId || '');
+        return;
+      }
+    } catch (_) {}
+  }
+  if (item.conversationId) {
+    openConversationInWindow(item.conversationId, item.contactName, accId, item.inboxId || '');
+  } else {
+    showToast('Nenhuma conversa encontrada para este contato.', 'info');
+  }
+}
+
+function sendFilteredRemindersToBulk() {
+  const source = Array.isArray(lastFilteredReminders) ? lastFilteredReminders : [];
+  if (source.length === 0) {
+    showToast('Nenhum lembrete filtrado para enviar em massa.', 'info');
+    return;
+  }
+
+  const seenPhones = new Set();
+  const contacts = [];
+  let idx = 1;
+  source.forEach(item => {
+    const rawPhone = String(item.contactPhone || '').trim();
+    const digits = rawPhone.replace(/\D/g, '');
+    if (!digits || seenPhones.has(digits)) return;
+    seenPhones.add(digits);
+    contacts.push({
+      index: idx++,
+      name: item.contactName || 'Cliente',
+      phone: rawPhone,
+      status: 'pending'
+    });
+  });
+
+  if (contacts.length === 0) {
+    showToast('Nenhum contato filtrado possui telefone cadastrado.', 'error');
+    return;
+  }
+
+  bulkContactsList = contacts;
+  if (elements.csvFilenameText) elements.csvFilenameText.textContent = `Lembretes Filtrados (${contacts.length} contatos)`;
+  if (elements.csvDropZone) elements.csvDropZone.classList.add('hidden');
+  if (elements.csvLoadedBadge) elements.csvLoadedBadge.classList.remove('hidden');
+  if (elements.csvPreviewContainer) elements.csvPreviewContainer.classList.remove('hidden');
+  if (elements.csvContactsCount) elements.csvContactsCount.textContent = contacts.length;
+
+  renderCSVPreviewTable();
+  renderBulkPreview();
+
+  // Navega para a aba Novo Chat -> Sub-aba Envio em Massa
+  switchTab('new-chat');
+  const bulkTabBtn = document.getElementById('subtab-btn-bulk');
+  if (bulkTabBtn) bulkTabBtn.click();
+
+  showToast(`${contacts.length} contatos dos lembretes filtrados carregados para Disparo em Massa!`, 'success');
+}
+
+// SAVE CURRENT CONVERSATION SUBMIT (AGORA VINCULADO AO CONTATO NO CHATWOOT)
 async function handleSaveCurrentSubmit(e) {
   e.preventDefault();
 
   const title = elements.saveTitle.value.trim();
   const notes = elements.saveNotes.value.trim();
-  
+  const visibilityEl = document.getElementById('save-visibility');
+  const visibility = visibilityEl ? visibilityEl.value : 'private';
+
   if (!title) {
     showToast('Digite um título para o lembrete.', 'error');
     return;
   }
 
   const alarmEnabled = elements.saveAlarmEnable.checked;
-  let alarmTime = '';
+  let alarmTime = null;
   if (alarmEnabled) {
     const val = elements.saveAlarmDatetime.value; // Format: YYYY-MM-DDTHH:MM
     const match = val.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/);
@@ -2477,251 +3023,313 @@ async function handleSaveCurrentSubmit(e) {
       showToast('Formato de data e hora inválido.', 'error');
       return;
     }
-    const year = parseInt(match[1], 10);
-    const month = parseInt(match[2], 10) - 1; // 0-indexed
-    const day = parseInt(match[3], 10);
-    const hour = parseInt(match[4], 10);
-    const minute = parseInt(match[5], 10);
-    const selectedTime = new Date(year, month, day, hour, minute).getTime();
+    const selectedTime = new Date(
+      parseInt(match[1], 10),
+      parseInt(match[2], 10) - 1,
+      parseInt(match[3], 10),
+      parseInt(match[4], 10),
+      parseInt(match[5], 10)
+    ).getTime();
 
-    if (isNaN(selectedTime) || selectedTime <= Date.now()) {
-      showToast('Selecione uma data e hora futura para o alarme.', 'error');
+    if (isNaN(selectedTime)) {
+      showToast('Selecione uma data e hora válida.', 'error');
       return;
     }
     alarmTime = selectedTime;
   }
 
+  const user = await ensureCurrentUserProfile();
+  const contactId = await resolveContactIdForCurrentTab();
+  const accId = currentTabInfo.accountId || currentAccountId || config.defaultAccount || user.accountId;
+
+  const reminderId = editingReminderId || `rem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const reminder = {
-    id: `reminder_${currentTabInfo.accountId}_${currentTabInfo.conversationId}`,
-    url: currentTabInfo.url,
-    accountId: currentTabInfo.accountId,
-    conversationId: currentTabInfo.conversationId,
-    inboxId: currentTabInfo.inboxId || '',
+    id: reminderId,
+    url: currentTabInfo.url || '',
+    accountId: String(accId || ''),
+    conversationId: String(currentTabInfo.conversationId || ''),
+    inboxId: String(currentTabInfo.inboxId || ''),
     contactName: currentTabInfo.contactName || 'Cliente',
-    contactId: currentTabInfo.contactId || '',
+    contactId: String(contactId || ''),
     contactPhone: currentTabInfo.contactPhone || '',
     title: title,
     tags: [...activeTags],
     notes: notes,
-    alarmTime: alarmTime,
+    visibility: visibility,
+    createdById: user.id,
+    createdByName: user.name,
+    isCompleted: false,
+    hasAlarm: Boolean(alarmEnabled && alarmTime),
+    alarmTime: alarmEnabled ? alarmTime : null,
+    reminderDate: (alarmEnabled && alarmTime) ? new Date(alarmTime).toISOString() : null,
     savedAt: Date.now()
   };
 
-  const currentList = await getRemindersFromStorage();
-  const filteredList = currentList.filter(item => item.id !== reminder.id);
-  filteredList.unshift(reminder);
-
-  await saveRemindersToStorage(filteredList);
-
-  // Create alarm if time is set
-  if (alarmTime) {
-    chrome.alarms.create(reminder.id, { when: alarmTime });
+  let savedRemote = false;
+  if (contactId > 0) {
+    try {
+      savedRemote = await saveReminderToChatwootContact(reminder);
+    } catch (err) {
+      console.error('Erro ao salvar lembrete no contato Chatwoot:', err);
+    }
   }
 
-  showToast('Lembrete salvo e sincronizado na conta Google!', 'success');
-  
+  // Atualiza cache local imediatamente
+  const currentList = Array.isArray(cachedReminders) ? [...cachedReminders] : [];
+  const filteredList = currentList.filter(item => String(item.id) !== String(reminder.id));
+  filteredList.unshift(reminder);
+  cachedReminders = filteredList;
+  await new Promise((resolve) => chrome.storage.local.set({ chatwootReminders: filteredList }, resolve));
+
+  if (reminder.alarmTime && reminder.alarmTime > Date.now()) {
+    chrome.alarms.create(reminder.id, { when: reminder.alarmTime });
+  }
+
+  editingReminderId = null;
+  showToast(
+    savedRemote
+      ? 'Lembrete salvo no Contato do Chatwoot (sincronizado com o App)!'
+      : 'Lembrete salvo localmente.',
+    'success'
+  );
+
   // Reset form
+  elements.saveTitle.value = '';
   elements.saveNotes.value = '';
   elements.saveAlarmEnable.checked = false;
   elements.saveAlarmDatetimeWrapper.classList.add('hidden');
   elements.saveAlarmDatetime.value = '';
+  if (visibilityEl) visibilityEl.value = 'private';
   activeTags = [];
   renderTags();
-  
-  // Collapse quick reminder section and refresh list
+
   const quickReminderSection = document.getElementById('quick-reminder-section');
   if (quickReminderSection) {
     quickReminderSection.classList.add('hidden');
   }
-  loadReminders();
+  loadReminders(elements.searchInput?.value || '');
   if (isChatWindowMode) {
     switchTab('chats');
   }
 }
 
-// LOAD & RENDER REMINDERS
-async function loadReminders(searchQuery = '') {
-  const list = await getRemindersFromStorage();
+// LOAD & RENDER REMINDERS (COM FILTRO POR CONTATO, TÍTULO, LABEL, DESCRIÇÃO E VISIBILIDADE)
+async function loadReminders(searchQuery = '', forceRemote = false) {
+  let list = Array.isArray(cachedReminders) && cachedReminders.length > 0 && !forceRemote
+    ? cachedReminders
+    : await syncRemindersFromChatwoot();
+
+  if (!Array.isArray(list) || list.length === 0) {
+    list = await getRemindersFromStorage();
+  }
+
   elements.remindersList.innerHTML = '';
 
-    const query = searchQuery.trim().toLowerCase();
-    const filtered = list.filter(item => {
-      if (!query) return true;
-      const titleMatch = (item.title || '').toLowerCase().includes(query);
-      const contactMatch = (item.contactName || '').toLowerCase().includes(query);
-      const notesMatch = (item.notes || '').toLowerCase().includes(query);
-      const tagsMatch = Array.isArray(item.tags) && item.tags.some(tag => tag.toLowerCase().includes(query));
-      return titleMatch || contactMatch || notesMatch || tagsMatch;
-    });
-
-    if (filtered.length === 0) {
-      elements.remindersList.innerHTML = `
-        <div class="empty-state">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
-          <h3>Nenhum Lembrete Encontrado</h3>
-          <p>${query ? 'Não há lembretes correspondentes à sua busca.' : 'Abra uma conversa nas suas Conversas para criar seu primeiro lembrete.'}</p>
-        </div>
-      `;
-      return;
+  const query = searchQuery.trim().toLowerCase();
+  const filtered = list.filter(item => {
+    if (!item) return false;
+    // Filtro de visibilidade / concluídos
+    if (activeReminderVisibilityFilter === 'completed') {
+      if (!item.isCompleted) return false;
+    } else {
+      if (item.isCompleted) return false;
+      if (activeReminderVisibilityFilter === 'private' && item.visibility === 'shared') return false;
+      if (activeReminderVisibilityFilter === 'shared' && item.visibility !== 'shared') return false;
     }
 
-    filtered.forEach(item => {
-      if (!item) return;
-      const card = document.createElement('div');
-      card.className = 'reminder-card';
-      
-      // Build tags HTML
-      let tagsHtml = '';
-      if (item.tags && item.tags.length > 0) {
-        tagsHtml = '<div class="reminder-tags">';
-        item.tags.forEach(t => {
-          tagsHtml += `<span class="tag-badge">${t}</span>`;
-        });
-        tagsHtml += '</div>';
-      }
+    if (!query) return true;
+    const titleMatch = (item.title || '').toLowerCase().includes(query);
+    const contactMatch = (item.contactName || '').toLowerCase().includes(query) ||
+      (item.contactPhone || '').toLowerCase().includes(query);
+    const notesMatch = (item.notes || '').toLowerCase().includes(query);
+    const tagsMatch = Array.isArray(item.tags) && item.tags.some(tag => String(tag).toLowerCase().includes(query));
+    const contactLabelsMatch = Array.isArray(item.contactLabels) && item.contactLabels.some(tag => String(tag).toLowerCase().includes(query));
+    return titleMatch || contactMatch || notesMatch || tagsMatch || contactLabelsMatch;
+  });
 
-      // Build notes HTML
-      let notesHtml = '';
-      if (item.notes) {
-        notesHtml = `<div class="reminder-notes">${item.notes}</div>`;
-      }
+  lastFilteredReminders = filtered;
 
-      // Build alarm HTML
-      let alarmHtml = '';
-      if (item.alarmTime) {
-        const date = new Date(item.alarmTime);
-        const dateStr = date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-        const hasPassed = date.getTime() <= Date.now();
-        const alarmClass = hasPassed ? 'alarm-tag passed' : 'alarm-tag';
-        alarmHtml = `
-          <div class="${alarmClass}">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-            Lembrete programado: ${dateStr}
-          </div>
-        `;
-      }
+  if (filtered.length === 0) {
+    elements.remindersList.innerHTML = `
+      <div class="empty-state">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+        <h3>Nenhum Lembrete Encontrado</h3>
+        <p>${query ? 'Não há lembretes correspondentes à sua busca.' : 'Abra uma conversa ou clique em Sync para carregar os lembretes dos contatos.'}</p>
+      </div>
+    `;
+    return;
+  }
 
-      card.innerHTML = `
-        <div class="reminder-header">
-          <a href="#" class="reminder-title-link" title="Abrir conversa na extensão">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 4px;"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
-            ${item.title}
-          </a>
-          <button class="btn-delete" data-id="${item.id}" title="Excluir Lembrete">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
-          </button>
-        </div>
-        
-        <div class="reminder-meta">
-          <span>Contato: <strong>${item.contactName}</strong></span>
-          <span>•</span>
-          <span>ID: #${item.conversationId} <span class="inbox-name-badge" data-acc="${item.accountId}" data-inbox="${item.inboxId || ''}"></span></span>
-        </div>
-        
-        ${alarmHtml}
-        ${notesHtml}
-        ${tagsHtml}
+  filtered.forEach(item => {
+    if (!item) return;
+    const card = document.createElement('div');
+    card.className = 'reminder-card';
+    if (item.isCompleted) card.style.opacity = '0.68';
 
-        <div class="reminder-actions-row" style="margin-top: 12px; display: flex; gap: 8px; border-top: 1px solid var(--border-color); padding-top: 10px;">
-          <!-- Open in Chatwoot (browser tab) -->
-          <button class="btn btn-secondary btn-small btn-open-chatwoot" style="flex: 1; padding: 4px 8px; font-size: 11px; display: flex; align-items: center; justify-content: center; gap: 4px;" title="Abrir no painel do Chatwoot">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
-            Abrir Chatwoot
-          </button>
-          
-          <!-- Edit Reminder -->
-          <button class="btn btn-secondary btn-small btn-edit-reminder" style="padding: 4px 10px; font-size: 11px; display: flex; align-items: center; justify-content: center; gap: 4px;" title="Editar Lembrete">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
-            Editar
-          </button>
+    const allLabels = [
+      ...(Array.isArray(item.tags) ? item.tags : []),
+      ...(Array.isArray(item.contactLabels) ? item.contactLabels : [])
+    ].filter((v, i, arr) => v && arr.indexOf(v) === i);
+
+    let tagsHtml = '';
+    if (allLabels.length > 0) {
+      tagsHtml = '<div class="reminder-tags">';
+      allLabels.forEach(t => {
+        tagsHtml += `<span class="tag-badge">#${escapeHtml(t)}</span>`;
+      });
+      tagsHtml += '</div>';
+    }
+
+    let notesHtml = '';
+    if (item.notes) {
+      notesHtml = `<div class="reminder-notes">${escapeHtml(item.notes)}</div>`;
+    }
+
+    let alarmHtml = '';
+    const dateRef = item.alarmTime || (item.reminderDate ? new Date(item.reminderDate).getTime() : null);
+    if (dateRef && !isNaN(dateRef)) {
+      const date = new Date(dateRef);
+      const dateStr = date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const hasPassed = !item.isCompleted && date.getTime() <= Date.now();
+      const alarmClass = hasPassed ? 'alarm-tag passed' : 'alarm-tag';
+      alarmHtml = `
+        <div class="${alarmClass}">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+          ${item.isCompleted ? 'Concluído' : (hasPassed ? 'Atrasado' : 'Programado')}: ${dateStr}
         </div>
       `;
+    }
 
-      // Open conversation directly in a window when clicking title link
-      const titleLink = card.querySelector('.reminder-title-link');
-      if (titleLink) {
-        titleLink.addEventListener('click', (e) => {
-          e.preventDefault();
-          openConversationInWindow(item.conversationId, item.contactName, item.accountId, item.inboxId || '');
-        });
-      }
+    const visBadge = item.visibility === 'shared'
+      ? `<span class="tag-badge" style="background: rgba(16,185,129,0.18); color: #34d399; border: 1px solid rgba(16,185,129,0.45); font-size: 9.5px;">👥 Equipe${item.createdByName ? ' · ' + escapeHtml(item.createdByName.split(' ')[0]) : ''}</span>`
+      : `<span class="tag-badge" style="background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.40); font-size: 9.5px;">🔒 Individual</span>`;
 
-      // Open in Chatwoot tab
-      const btnOpenChatwoot = card.querySelector('.btn-open-chatwoot');
-      if (btnOpenChatwoot) {
-        btnOpenChatwoot.addEventListener('click', (e) => {
-          e.preventDefault();
-          chrome.tabs.create({ url: item.url || `${config.url}/app/accounts/${item.accountId}/conversations/${item.conversationId}` });
-        });
-      }
+    const canDelete = !item.createdById || !currentUserId || Number(item.createdById) === Number(currentUserId);
 
-      // Edit Reminder
-      const btnEditReminder = card.querySelector('.btn-edit-reminder');
-      if (btnEditReminder) {
-        btnEditReminder.addEventListener('click', (e) => {
-          e.preventDefault();
-          
-          currentTabInfo.isChatwootConv = true;
-          currentTabInfo.accountId = item.accountId;
-          currentTabInfo.conversationId = item.conversationId;
-          currentTabInfo.contactName = item.contactName;
-          currentTabInfo.contactId = item.contactId || '';
-          currentTabInfo.contactPhone = item.contactPhone || '';
-          currentTabInfo.inboxId = item.inboxId || '';
-          currentTabInfo.url = item.url || `${config.url}/app/accounts/${item.accountId}/conversations/${item.conversationId}`;
+    card.innerHTML = `
+      <div class="reminder-header">
+        <a href="#" class="reminder-title-link" title="Abrir conversa mais recente deste contato" style="${item.isCompleted ? 'text-decoration: line-through;' : ''}">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 4px;"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+          ${escapeHtml(item.title)}
+        </a>
+        <div style="display:flex; gap:4px; align-items:center;">
+          ${visBadge}
+          ${canDelete ? `<button class="btn-delete" data-id="${item.id}" title="Excluir Lembrete">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
+          </button>` : ''}
+        </div>
+      </div>
 
-          elements.saveTitle.value = item.title || '';
-          elements.saveNotes.value = item.notes || '';
-          
-          if (item.alarmTime) {
-            elements.saveAlarmEnable.checked = true;
-            elements.saveAlarmDatetimeWrapper.classList.remove('hidden');
-            elements.saveAlarmDatetime.value = formatTimestampToLocalDatetime(item.alarmTime);
-          } else {
-            elements.saveAlarmEnable.checked = false;
-            elements.saveAlarmDatetimeWrapper.classList.add('hidden');
-            elements.saveAlarmDatetime.value = '';
-          }
+      <div class="reminder-meta">
+        <span>Contato: <strong>${escapeHtml(item.contactName)}</strong></span>
+        ${item.contactPhone ? `<span>•</span><span>${escapeHtml(item.contactPhone)}</span>` : ''}
+      </div>
 
-          activeTags = Array.isArray(item.tags) ? [...item.tags] : [];
-          renderTags();
+      ${alarmHtml}
+      ${notesHtml}
+      ${tagsHtml}
 
-          elements.notChatwootWarning.classList.add('hidden');
-          elements.saveCurrentForm.classList.remove('hidden');
+      <div class="reminder-actions-row" style="margin-top: 10px; display: flex; gap: 6px; border-top: 1px solid var(--border-color); padding-top: 8px;">
+        <button class="btn btn-secondary btn-small btn-toggle-complete" style="padding: 4px 8px; font-size: 11px;">
+          ${item.isCompleted ? '↩ Reabrir' : '✓ Concluir'}
+        </button>
+        <button class="btn btn-secondary btn-small btn-open-chatwoot" style="flex: 1; padding: 4px 8px; font-size: 11px; display: flex; align-items: center; justify-content: center; gap: 4px;" title="Abrir conversa mais recente do contato">
+          Abrir Conversa
+        </button>
+        <button class="btn btn-secondary btn-small btn-edit-reminder" style="padding: 4px 10px; font-size: 11px;" title="Editar Lembrete">
+          Editar
+        </button>
+      </div>
+    `;
 
-          const tabPane = elements.remindersList.closest('.tab-pane');
-          if (tabPane) tabPane.scrollTop = 0;
+    const titleLink = card.querySelector('.reminder-title-link');
+    if (titleLink) {
+      titleLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        openContactLatestConversation(item);
+      });
+    }
 
-          const quickReminderSection = document.getElementById('quick-reminder-section');
-          if (quickReminderSection) {
-            quickReminderSection.classList.remove('hidden');
-          }
+    const btnOpenChatwoot = card.querySelector('.btn-open-chatwoot');
+    if (btnOpenChatwoot) {
+      btnOpenChatwoot.addEventListener('click', (e) => {
+        e.preventDefault();
+        openContactLatestConversation(item);
+      });
+    }
 
-          elements.saveTitle.focus();
-        });
-      }
+    const btnToggleComplete = card.querySelector('.btn-toggle-complete');
+    if (btnToggleComplete) {
+      btnToggleComplete.addEventListener('click', async (e) => {
+        e.preventDefault();
+        item.isCompleted = !item.isCompleted;
+        await saveReminderToChatwootContact(item).catch(() => {});
+        await new Promise((resolve) => chrome.storage.local.set({ chatwootReminders: cachedReminders }, resolve));
+        loadReminders(elements.searchInput?.value || '');
+      });
+    }
 
-      // Delete behavior
-      const btnDelete = card.querySelector('.btn-delete');
-      if (btnDelete) {
-        btnDelete.addEventListener('click', () => {
-          deleteReminder(item.id);
-        });
-      }
+    const btnEditReminder = card.querySelector('.btn-edit-reminder');
+    if (btnEditReminder) {
+      btnEditReminder.addEventListener('click', (e) => {
+        e.preventDefault();
+        editingReminderId = item.id;
+        currentTabInfo.isChatwootConv = true;
+        currentTabInfo.accountId = item.accountId;
+        currentTabInfo.conversationId = item.conversationId;
+        currentTabInfo.contactName = item.contactName;
+        currentTabInfo.contactId = item.contactId || '';
+        currentTabInfo.contactPhone = item.contactPhone || '';
+        currentTabInfo.inboxId = item.inboxId || '';
+        currentTabInfo.url = item.url || '';
 
-      elements.remindersList.appendChild(card);
-    });
-    resolveInboxNames();
+        elements.saveTitle.value = item.title || '';
+        elements.saveNotes.value = item.notes || '';
+        const visibilityEl = document.getElementById('save-visibility');
+        if (visibilityEl) visibilityEl.value = item.visibility === 'shared' ? 'shared' : 'private';
+
+        if (item.alarmTime) {
+          elements.saveAlarmEnable.checked = true;
+          elements.saveAlarmDatetimeWrapper.classList.remove('hidden');
+          elements.saveAlarmDatetime.value = formatTimestampToLocalDatetime(item.alarmTime);
+        } else {
+          elements.saveAlarmEnable.checked = false;
+          elements.saveAlarmDatetimeWrapper.classList.add('hidden');
+          elements.saveAlarmDatetime.value = '';
+        }
+
+        activeTags = Array.isArray(item.tags) ? [...item.tags] : [];
+        renderTags();
+
+        elements.notChatwootWarning.classList.add('hidden');
+        elements.saveCurrentForm.classList.remove('hidden');
+
+        const quickReminderSection = document.getElementById('quick-reminder-section');
+        if (quickReminderSection) quickReminderSection.classList.remove('hidden');
+        elements.saveTitle.focus();
+      });
+    }
+
+    const btnDelete = card.querySelector('.btn-delete');
+    if (btnDelete) {
+      btnDelete.addEventListener('click', () => deleteReminder(item.id));
+    }
+
+    elements.remindersList.appendChild(card);
+  });
 }
 
-
 async function deleteReminder(id) {
-  // Cancel chrome alarm
   chrome.alarms.clear(id);
+  const target = (cachedReminders || []).find(item => String(item.id) === String(id));
+  if (target && target.contactId) {
+    try {
+      await deleteReminderFromChatwootContact(target);
+    } catch (_) {}
+  }
 
-  const list = await getRemindersFromStorage();
-  const filteredList = list.filter(item => item.id !== id);
-  await saveRemindersToStorage(filteredList);
+  cachedReminders = (cachedReminders || []).filter(item => String(item.id) !== String(id));
+  await new Promise((resolve) => chrome.storage.local.set({ chatwootReminders: cachedReminders }, resolve));
   showToast('Lembrete excluído.', 'success');
   loadReminders(elements.searchInput?.value || '');
 }
@@ -2994,6 +3602,16 @@ function setupBulkMessaging() {
   if (elements.btnCancelBulk) {
     elements.btnCancelBulk.addEventListener('click', cancelBulkExecution);
   }
+  if (elements.btnNewBulkJob) {
+    elements.btnNewBulkJob.addEventListener('click', () => {
+      if (elements.subpaneBulk) elements.subpaneBulk.classList.remove('bulk-in-progress-mode');
+      if (elements.bulkActiveSummary) elements.bulkActiveSummary.classList.add('hidden');
+      if (elements.bulkRunningNotice) elements.bulkRunningNotice.classList.add('hidden');
+      if (elements.bulkExecutionArea) elements.bulkExecutionArea.classList.add('hidden');
+      if (elements.btnNewBulkJob) elements.btnNewBulkJob.classList.add('hidden');
+      if (elements.btnStartBulk) elements.btnStartBulk.classList.remove('hidden');
+    });
+  }
 }
 
 function resetCSVState() {
@@ -3144,19 +3762,107 @@ function renderBulkPreview() {
   elements.bulkMessagePreviewText.textContent = preview;
 }
 
-async function handleStartBulkSubmit() {
+async function restoreAndStartBulkExecution(state) {
+  if (!state) return;
+
+  // 1. Switch to new-chat tab and bulk subpane
+  switchTab('new-chat');
+  const subtabBtns = document.querySelectorAll('.sub-tab-btn');
+  subtabBtns.forEach(btn => {
+    if (btn.getAttribute('data-subtab') === 'bulk') {
+      btn.classList.add('active');
+    } else {
+      btn.classList.remove('active');
+    }
+  });
+  if (elements.subpaneIndividual) elements.subpaneIndividual.classList.add('hidden');
+  if (elements.subpaneBulk) {
+    elements.subpaneBulk.classList.remove('hidden');
+    elements.subpaneBulk.classList.add('bulk-in-progress-mode');
+  }
+
+  // 2. Restore account and inbox (provisional options so inputs are not blank)
+  if (state.accountId && elements.bulkChatAccount) {
+    elements.bulkChatAccount.innerHTML = `<option value="${state.accountId}" selected>Conta #${state.accountId}</option>`;
+  }
+  if (state.inboxId && elements.bulkChatInbox) {
+    elements.bulkChatInbox.innerHTML = `<option value="${state.inboxId}" selected>Caixa #${state.inboxId}</option>`;
+  }
+
+  // 3. Restore message template and delays
+  if (state.template && elements.bulkMessageTemplate) {
+    elements.bulkMessageTemplate.value = state.template;
+  }
+  if (state.minDelaySec && elements.bulkDelayMin) {
+    elements.bulkDelayMin.value = state.minDelaySec;
+  }
+  if (state.maxDelaySec && elements.bulkDelayMax) {
+    elements.bulkDelayMax.value = state.maxDelaySec;
+  }
+  if (state.batchPauseSec && elements.bulkBatchPause) {
+    elements.bulkBatchPause.value = state.batchPauseSec;
+  }
+
+  // 4. Restore CSV contacts list and UI badges
+  if (Array.isArray(state.contacts)) {
+    bulkContactsList = state.contacts;
+    if (elements.csvFilenameText) elements.csvFilenameText.textContent = state.csvFilename || 'contatos.csv';
+    if (elements.csvLoadedBadge) elements.csvLoadedBadge.classList.remove('hidden');
+    if (elements.csvDropZone) elements.csvDropZone.classList.add('hidden');
+    if (elements.csvPreviewContainer) elements.csvPreviewContainer.classList.remove('hidden');
+    if (elements.csvContactsCount) elements.csvContactsCount.textContent = bulkContactsList.length;
+
+    renderCSVPreviewTable();
+    renderBulkPreview();
+  }
+
+  // 5. Populate and display active summary chips
+  if (elements.bulkActiveSummary) elements.bulkActiveSummary.classList.remove('hidden');
+  if (elements.bulkSummaryContactsChip) {
+    elements.bulkSummaryContactsChip.textContent = `📋 ${bulkContactsList.length} Contatos (${state.csvFilename || 'contatos.csv'})`;
+  }
+  if (elements.bulkSummarySpeedChip) {
+    elements.bulkSummarySpeedChip.textContent = `⚡ ${state.minDelaySec || 15}s - ${state.maxDelaySec || 30}s delay`;
+  }
+  if (elements.bulkSummaryInboxChip) {
+    const accId = state.accountId || currentAccountId;
+    getInboxName(accId, state.inboxId).then(name => {
+      elements.bulkSummaryInboxChip.textContent = `📥 ${name ? name.toUpperCase() : 'Caixa #' + state.inboxId}`;
+    }).catch(() => {
+      elements.bulkSummaryInboxChip.textContent = `📥 Caixa #${state.inboxId}`;
+    });
+  }
+
+  if (elements.bulkRunningNotice) elements.bulkRunningNotice.classList.remove('hidden');
+  if (elements.bulkExecutionArea) elements.bulkExecutionArea.classList.remove('hidden');
+
+  // 6. Automatically begin sending immediately using state directly
+  setTimeout(() => {
+    handleStartBulkSubmit(state);
+  }, 150);
+}
+
+async function handleStartBulkSubmit(param) {
   if (isBulkRunning) return;
 
-  const accountId = elements.bulkChatAccount.value;
-  const inboxId = elements.bulkChatInbox.value;
-  const template = elements.bulkMessageTemplate.value.trim();
+  // Check if called from an event listener (like 'click') vs explicit state object
+  const isDomEvent = (param instanceof Event) || (param && (param.target || param.type));
+  const overrideState = isDomEvent ? null : param;
+
+  const accountId = overrideState?.accountId || elements.bulkChatAccount?.value;
+  const inboxId = overrideState?.inboxId || elements.bulkChatInbox?.value;
+  const template = (overrideState?.template || elements.bulkMessageTemplate?.value || '').trim();
+
+  if (overrideState && Array.isArray(overrideState.contacts)) {
+    bulkContactsList = overrideState.contacts;
+  }
 
   if (!accountId || !inboxId) {
     showToast('Selecione a Conta e a Caixa de Entrada.', 'error');
     return;
   }
 
-  if (bulkContactsList.length === 0) {
+  if (!bulkContactsList || bulkContactsList.length === 0) {
     showToast('Carregue um arquivo CSV com os contatos.', 'error');
     return;
   }
@@ -3166,18 +3872,98 @@ async function handleStartBulkSubmit() {
     return;
   }
 
-  const minDelaySec = parseInt(elements.bulkDelayMin.value, 10) || 15;
-  const maxDelaySec = parseInt(elements.bulkDelayMax.value, 10) || 30;
-  const batchPauseSec = parseInt(elements.bulkBatchPause.value, 10) || 60;
+  const minDelaySec = overrideState?.minDelaySec || parseInt(elements.bulkDelayMin.value, 10) || 15;
+  const maxDelaySec = overrideState?.maxDelaySec || parseInt(elements.bulkDelayMax.value, 10) || 30;
+  const batchPauseSec = overrideState?.batchPauseSec || parseInt(elements.bulkBatchPause.value, 10) || 60;
+
+  // PERSISTENCE CHECK: If running in regular toolbar popup (and not from autostart), open in standalone floating window
+  const urlParams = new URLSearchParams(window.location.search);
+  const isStandaloneApp = urlParams.get('mode') === 'standaloneApp';
+
+  if (!isStandaloneApp && !isChatWindowMode && !overrideState) {
+    const bulkState = {
+      accountId,
+      inboxId,
+      template,
+      minDelaySec,
+      maxDelaySec,
+      batchPauseSec,
+      contacts: bulkContactsList,
+      csvFilename: elements.csvFilenameText ? elements.csvFilenameText.textContent : 'contatos.csv'
+    };
+
+    showToast('Abrindo janela flutuante para iniciar os disparos...', 'info');
+    await new Promise(res => chrome.storage.local.set({ pendingBulkExecution: bulkState }, res));
+
+    const screenW = window.screen.availWidth || 1280;
+    const screenH = window.screen.availHeight || 800;
+    const winW = 460;
+    const winH = 720;
+    const centerLeft = Math.max(0, Math.round((screenW - winW) / 2));
+    const centerTop = Math.max(0, Math.round((screenH - winH) / 2));
+
+    const popoutUrl = chrome.runtime.getURL('popup.html?mode=standaloneApp&tab=new-chat&subpane=bulk&autostartBulk=1');
+    chrome.windows.create({
+      url: popoutUrl,
+      type: 'popup',
+      width: winW,
+      height: winH,
+      left: centerLeft,
+      top: centerTop,
+      focused: true
+    }, (createdWin) => {
+      if (chrome.runtime.lastError) {
+        console.error('Error creating window:', chrome.runtime.lastError);
+        showToast('Não foi possível abrir janela flutuante.', 'error');
+      } else {
+        if (createdWin && createdWin.id) {
+          chrome.windows.update(createdWin.id, { focused: true, drawAttention: true });
+        }
+        setTimeout(() => window.close(), 250);
+      }
+    });
+    return;
+  }
 
   isBulkRunning = true;
   isBulkPaused = false;
   isBulkCancelled = false;
 
+  // Switch to progress view mode (hide configs, show active summary & progress)
+  if (elements.subpaneBulk) {
+    elements.subpaneBulk.classList.add('bulk-in-progress-mode');
+  }
+  if (elements.bulkActiveSummary) {
+    elements.bulkActiveSummary.classList.remove('hidden');
+    if (elements.bulkSummaryContactsChip) {
+      elements.bulkSummaryContactsChip.textContent = `📋 ${bulkContactsList.length} Contatos (${overrideState?.csvFilename || elements.csvFilenameText?.textContent || 'contatos.csv'})`;
+    }
+    if (elements.bulkSummarySpeedChip) {
+      elements.bulkSummarySpeedChip.textContent = `⚡ ${minDelaySec}s - ${maxDelaySec}s delay`;
+    }
+    if (elements.bulkSummaryInboxChip) {
+      getInboxName(accountId, inboxId).then(name => {
+        elements.bulkSummaryInboxChip.textContent = `📥 ${name ? name.toUpperCase() : 'Caixa #' + inboxId}`;
+      }).catch(() => {
+        elements.bulkSummaryInboxChip.textContent = `📥 Caixa #${inboxId}`;
+      });
+    }
+  }
+
   elements.btnStartBulk.classList.add('hidden');
   elements.btnPauseBulk.classList.remove('hidden');
   elements.btnCancelBulk.classList.remove('hidden');
+  if (elements.btnNewBulkJob) elements.btnNewBulkJob.classList.add('hidden');
   elements.bulkExecutionArea.classList.remove('hidden');
+  if (elements.bulkRunningNotice) {
+    elements.bulkRunningNotice.classList.remove('hidden');
+  }
+
+  // Scroll to progress area
+  if (elements.bulkExecutionArea) {
+    elements.bulkExecutionArea.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
   elements.btnPauseBulk.textContent = '⏸️ Pausar';
   if (elements.bulkLogBox) elements.bulkLogBox.innerHTML = '';
 
@@ -3308,6 +4094,13 @@ async function handleStartBulkSubmit() {
   elements.btnStartBulk.classList.remove('hidden');
   elements.btnPauseBulk.classList.add('hidden');
   elements.btnCancelBulk.classList.add('hidden');
+  if (elements.btnNewBulkJob) {
+    elements.btnNewBulkJob.classList.remove('hidden');
+  }
+  if (elements.bulkRunningNotice) {
+    elements.bulkRunningNotice.classList.add('hidden');
+  }
+
   if (elements.bulkTimerLabel) {
     elements.bulkTimerLabel.textContent = isBulkCancelled ? 'Cancelado' : 'Concluído! 🎉';
   }
@@ -3345,9 +4138,16 @@ function cancelBulkExecution() {
   if (confirm('Tem certeza que deseja cancelar os envios restantes em massa?')) {
     isBulkCancelled = true;
     isBulkPaused = false;
+    isBulkRunning = false;
     elements.btnStartBulk.classList.remove('hidden');
     elements.btnPauseBulk.classList.add('hidden');
     elements.btnCancelBulk.classList.add('hidden');
+    if (elements.btnNewBulkJob) {
+      elements.btnNewBulkJob.classList.remove('hidden');
+    }
+    if (elements.bulkRunningNotice) {
+      elements.bulkRunningNotice.classList.add('hidden');
+    }
     if (elements.bulkTimerLabel) elements.bulkTimerLabel.textContent = 'Cancelado 🛑';
   }
 }
@@ -4295,6 +5095,31 @@ function normalizeSearchString(str) {
     .toLowerCase();
 }
 
+function setupInboxSelectorPillHandlers() {
+  if (elements.btnInboxPill && elements.inboxDropdownPopover) {
+    elements.btnInboxPill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      elements.inboxDropdownPopover.classList.toggle('hidden');
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.inbox-selector-wrapper')) {
+        if (elements.inboxDropdownPopover) {
+          elements.inboxDropdownPopover.classList.add('hidden');
+        }
+      }
+    });
+  }
+
+  if (elements.btnInboxActiveChip) {
+    elements.btnInboxActiveChip.addEventListener('click', (e) => {
+      e.preventDefault();
+      selectedInboxFilterId = null;
+      filterAndRenderConversations();
+    });
+  }
+}
+
 function filterAndRenderConversations() {
   try {
     const rawQuery = elements.chatsSearchInput ? elements.chatsSearchInput.value : '';
@@ -4326,6 +5151,94 @@ function filterAndRenderConversations() {
     } else {
       const openSource = openConversationsCache.length > 0 ? openConversationsCache : fetchedConversations;
       sourceConversations = openSource.filter(item => item && item.status !== 'resolved');
+    }
+
+    // Check active inboxes from all available conversations (matching Flutter app)
+    const activeInboxes = new Set();
+    const allConvsForInboxes = Array.isArray(openConversationsCache) && openConversationsCache.length > 0 
+      ? openConversationsCache 
+      : (Array.isArray(fetchedConversations) ? fetchedConversations : []);
+      
+    allConvsForInboxes.forEach(c => {
+      if (c && c.inbox_id) activeInboxes.add(String(c.inbox_id));
+    });
+
+    const hasMultiple = activeInboxes.size > 1;
+    const accId = currentAccountId || config.defaultAccount;
+
+    if (elements.btnInboxPill) {
+      if (hasMultiple) {
+        elements.btnInboxPill.classList.remove('hidden');
+
+        // Populate popover list
+        if (elements.inboxDropdownList) {
+          elements.inboxDropdownList.innerHTML = '';
+
+          // Option: Todas as Caixas
+          const allItem = document.createElement('div');
+          allItem.className = `inbox-dropdown-item ${selectedInboxFilterId === null ? 'active' : ''}`;
+          allItem.innerHTML = `
+            <span>Todas as Caixas</span>
+            <span class="inbox-count-badge">${allConvsForInboxes.length}</span>
+          `;
+          allItem.addEventListener('click', () => {
+            selectedInboxFilterId = null;
+            if (elements.inboxDropdownPopover) elements.inboxDropdownPopover.classList.add('hidden');
+            filterAndRenderConversations();
+          });
+          elements.inboxDropdownList.appendChild(allItem);
+
+          // Options for each individual inbox
+          activeInboxes.forEach(async (inboxId) => {
+            const inboxName = await getInboxName(accId, inboxId);
+            const count = allConvsForInboxes.filter(c => c && String(c.inbox_id) === String(inboxId)).length;
+            const item = document.createElement('div');
+            item.className = `inbox-dropdown-item ${String(selectedInboxFilterId) === String(inboxId) ? 'active' : ''}`;
+            item.innerHTML = `
+              <span>📥 ${escapeHtml(inboxName ? inboxName.toUpperCase() : `Caixa #${inboxId}`)}</span>
+              <span class="inbox-count-badge">${count}</span>
+            `;
+            item.addEventListener('click', () => {
+              selectedInboxFilterId = String(inboxId);
+              if (elements.inboxDropdownPopover) elements.inboxDropdownPopover.classList.add('hidden');
+              filterAndRenderConversations();
+            });
+            if (elements.inboxDropdownList) elements.inboxDropdownList.appendChild(item);
+          });
+        }
+
+        // Update Pill Button appearance & Active Chip
+        if (selectedInboxFilterId !== null && activeInboxes.has(String(selectedInboxFilterId))) {
+          elements.btnInboxPill.classList.add('filtered');
+          getInboxName(accId, selectedInboxFilterId).then(name => {
+            const upper = name ? name.toUpperCase() : `CAIXA #${selectedInboxFilterId}`;
+            if (elements.inboxPillText) elements.inboxPillText.textContent = upper;
+            if (elements.inboxChipLabel) elements.inboxChipLabel.textContent = `📥 ${upper}`;
+          });
+
+          if (elements.btnInboxActiveChip) {
+            elements.btnInboxActiveChip.classList.remove('hidden');
+          }
+        } else {
+          selectedInboxFilterId = null;
+          elements.btnInboxPill.classList.remove('filtered');
+          if (elements.inboxPillText) elements.inboxPillText.textContent = 'Todas as Caixas';
+          if (elements.btnInboxActiveChip) {
+            elements.btnInboxActiveChip.classList.add('hidden');
+          }
+        }
+      } else {
+        // Less than 2 inboxes: completely hide selector and active chip
+        selectedInboxFilterId = null;
+        elements.btnInboxPill.classList.add('hidden');
+        if (elements.btnInboxActiveChip) elements.btnInboxActiveChip.classList.add('hidden');
+        if (elements.inboxDropdownPopover) elements.inboxDropdownPopover.classList.add('hidden');
+      }
+    }
+
+    // Filter conversations by selected inbox if set
+    if (selectedInboxFilterId !== null) {
+      sourceConversations = sourceConversations.filter(item => item && String(item.inbox_id) === String(selectedInboxFilterId));
     }
 
     if (!normalizedQuery) {
@@ -6263,49 +7176,42 @@ async function exportRemindersToCSV() {
   }
 
   try {
-    const list = await getRemindersFromStorage();
+    const list = (Array.isArray(lastFilteredReminders) && lastFilteredReminders.length > 0)
+      ? lastFilteredReminders
+      : await getRemindersFromStorage();
     if (!list || list.length === 0) {
-      showToast('Nenhum lembrete salvo para exportar.', 'info');
+      showToast('Nenhum lembrete filtrado para exportar.', 'info');
       return;
     }
 
-    // Attempt to enrich missing phone numbers from cache or conversation API
-    for (const item of list) {
-      if (!item.contactPhone && item.conversationId && item.accountId) {
-        const conv = [...openConversationsCache, ...fetchedConversations].find(c => c && String(c.id) === String(item.conversationId));
-        if (conv) {
-          const ph = conv.meta?.sender?.phone_number || conv.sender?.phone_number || conv.meta?.sender?.identifier || '';
-          if (ph) item.contactPhone = ph;
-        } else if (config.url && config.token) {
-          try {
-            const apiConv = await chatwootFetch(`/api/v1/accounts/${item.accountId}/conversations/${item.conversationId}`);
-            const ph = apiConv?.meta?.sender?.phone_number || apiConv?.sender?.phone_number || apiConv?.meta?.sender?.identifier || '';
-            if (ph) item.contactPhone = ph;
-          } catch (e) {}
-        }
-      }
-    }
-
-    // Persist any enriched phone data
-    saveRemindersToStorage(list).catch(() => {});
-
-    // CSV format: Comma separated, individual column for each requested field
-    const headers = ['Nome do Contato', 'Telefone', 'Rótulos', 'Título', 'Anotações'];
+    const headers = ['ID Contato', 'Nome do Contato', 'Telefone', 'Título', 'Descrição', 'Labels', 'Visibilidade', 'Data do Lembrete', 'Status'];
     const rows = [headers.map(escapeCsvCell).join(',')];
 
     list.forEach(item => {
+      const contactId = item.contactId || '';
       const contactName = item.contactName || '';
       const phone = item.contactPhone || '';
-      const tags = Array.isArray(item.tags) ? item.tags.join(', ') : '';
       const title = item.title || '';
       const notes = item.notes || '';
+      const labels = [
+        ...(Array.isArray(item.tags) ? item.tags : []),
+        ...(Array.isArray(item.contactLabels) ? item.contactLabels : [])
+      ].filter((v, i, arr) => v && arr.indexOf(v) === i).join(', ');
+      const vis = item.visibility === 'shared' ? 'Compartilhado (Equipe)' : 'Individual';
+      const dt = item.alarmTime || (item.reminderDate ? new Date(item.reminderDate).getTime() : null);
+      const dateStr = dt && !isNaN(dt) ? new Date(dt).toLocaleString('pt-BR') : '';
+      const status = item.isCompleted ? 'Concluído' : 'Pendente';
 
       rows.push([
+        escapeCsvCell(contactId),
         escapeCsvCell(contactName),
         escapeCsvCell(phone),
-        escapeCsvCell(tags),
         escapeCsvCell(title),
-        escapeCsvCell(notes)
+        escapeCsvCell(notes),
+        escapeCsvCell(labels),
+        escapeCsvCell(vis),
+        escapeCsvCell(dateStr),
+        escapeCsvCell(status)
       ].join(','));
     });
 
@@ -6988,6 +7894,7 @@ async function sendChatMessage(e) {
     cancelMessageReply();
     
     notifyMessageSent(conversationId, accountId);
+    playAppSound('send');
     await loadChatMessages(accountId, conversationId, true);
   } catch (err) {
     console.error('Error sending message:', err);
@@ -7854,6 +8761,7 @@ async function sendAudioMessage(file) {
 
     showToast('Áudio enviado com sucesso!', 'success');
     notifyMessageSent(conversationId, accountId);
+    playAppSound('send');
     await loadChatMessages(accountId, conversationId, true);
   } catch (err) {
     console.error('Error sending audio message:', err);
@@ -8688,6 +9596,17 @@ function setupContextMenuHandlers() {
     menu.classList.add('hidden');
   });
 
+  // Handle "Encaminhar" option click
+  const forwardBtn = document.getElementById('btn-msg-forward');
+  if (forwardBtn) {
+    forwardBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (!activeContextMessage) return;
+      menu.classList.add('hidden');
+      openForwardModal(activeContextMessage);
+    });
+  }
+
   // Handle "Excluir" option click
   deleteBtn.addEventListener('click', async (e) => {
     e.preventDefault();
@@ -8715,6 +9634,238 @@ function setupContextMenuHandlers() {
       menu.classList.add('hidden');
     }
   });
+}
+
+// ==========================================
+// FORWARD MESSAGE SYSTEM (CHATWOOT HELPER 4.1.0)
+// ==========================================
+function setupForwardModalHandlers() {
+  if (elements.btnForwardModalClose) {
+    elements.btnForwardModalClose.addEventListener('click', () => {
+      if (elements.forwardModal) elements.forwardModal.classList.add('hidden');
+    });
+  }
+
+  if (elements.forwardModal) {
+    elements.forwardModal.addEventListener('click', (e) => {
+      if (e.target === elements.forwardModal) {
+        elements.forwardModal.classList.add('hidden');
+      }
+    });
+  }
+
+  if (elements.forwardSearchInput) {
+    elements.forwardSearchInput.addEventListener('input', (e) => {
+      const q = e.target.value.trim();
+      renderForwardConversationsList(q);
+    });
+  }
+}
+
+function renderForwardInboxChips(activeInboxes) {
+  if (!elements.forwardInboxFilterChips) return;
+  elements.forwardInboxFilterChips.innerHTML = '';
+
+  const allChip = document.createElement('button');
+  allChip.type = 'button';
+  allChip.className = `forward-inbox-chip ${forwardSelectedInboxId === null ? 'active' : ''}`;
+  allChip.textContent = 'Todas';
+  allChip.addEventListener('click', () => {
+    forwardSelectedInboxId = null;
+    renderForwardInboxChips(activeInboxes);
+    const q = elements.forwardSearchInput ? elements.forwardSearchInput.value.trim() : '';
+    renderForwardConversationsList(q);
+  });
+  elements.forwardInboxFilterChips.appendChild(allChip);
+
+  const accId = currentAccountId || config.defaultAccount;
+  activeInboxes.forEach(async (inboxId) => {
+    const inboxName = await getInboxName(accId, inboxId);
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `forward-inbox-chip ${String(forwardSelectedInboxId) === String(inboxId) ? 'active' : ''}`;
+    chip.textContent = `📥 ${inboxName ? inboxName.toUpperCase() : `Caixa #${inboxId}`}`;
+    chip.addEventListener('click', () => {
+      forwardSelectedInboxId = String(inboxId);
+      renderForwardInboxChips(activeInboxes);
+      const q = elements.forwardSearchInput ? elements.forwardSearchInput.value.trim() : '';
+      renderForwardConversationsList(q);
+    });
+    if (elements.forwardInboxFilterChips) elements.forwardInboxFilterChips.appendChild(chip);
+  });
+}
+
+function openForwardModal(msg) {
+  currentMessageToForward = msg;
+  if (!elements.forwardModal) return;
+
+  elements.forwardModal.classList.remove('hidden');
+
+  if (elements.forwardSearchInput) {
+    elements.forwardSearchInput.value = '';
+    setTimeout(() => elements.forwardSearchInput.focus(), 80);
+  }
+
+  // Combine open & fetched conversations, eliminating duplicate conversation IDs
+  const allConvs = [...(openConversationsCache || []), ...(fetchedConversations || [])];
+  const uniqueMap = new Map();
+  allConvs.forEach(c => {
+    if (c && c.id && !uniqueMap.has(String(c.id))) {
+      uniqueMap.set(String(c.id), c);
+    }
+  });
+  forwardTargetConversations = Array.from(uniqueMap.values());
+
+  // Check how many inboxes actually have conversations
+  const activeInboxes = new Set();
+  forwardTargetConversations.forEach(c => {
+    if (c && c.inbox_id) activeInboxes.add(String(c.inbox_id));
+  });
+
+  forwardSelectedInboxId = null;
+  if (activeInboxes.size > 1 && elements.forwardInboxFilterChips) {
+    elements.forwardInboxFilterChips.classList.remove('hidden');
+    renderForwardInboxChips(activeInboxes);
+  } else if (elements.forwardInboxFilterChips) {
+    elements.forwardInboxFilterChips.classList.add('hidden');
+  }
+
+  renderForwardConversationsList('');
+}
+
+async function renderForwardConversationsList(searchQuery = '') {
+  if (!elements.forwardConversationsList) return;
+
+  const normalizedQuery = normalizeSearchString(searchQuery);
+
+  let filtered = forwardTargetConversations.filter(c => {
+    if (forwardSelectedInboxId !== null && String(c.inbox_id) !== String(forwardSelectedInboxId)) {
+      return false;
+    }
+    if (normalizedQuery) {
+      const name = normalizeSearchString(c.meta?.sender?.name || '');
+      const phone = normalizeSearchString(c.meta?.sender?.phone_number || '');
+      return name.includes(normalizedQuery) || phone.includes(normalizedQuery);
+    }
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    elements.forwardConversationsList.innerHTML = `
+      <div style="text-align: center; padding: 28px 12px; color: var(--text-secondary); font-size: 12px;">
+        Nenhuma conversa disponível para encaminhar.
+      </div>
+    `;
+    return;
+  }
+
+  elements.forwardConversationsList.innerHTML = '';
+  const accId = currentAccountId || config.defaultAccount;
+
+  filtered.forEach(conv => {
+    const itemEl = document.createElement('div');
+    itemEl.className = 'forward-conv-item';
+
+    const sender = conv.meta?.sender || {};
+    const name = sender.name || 'Cliente';
+    const phone = sender.phone_number || '';
+    const avatar = sender.thumbnail || sender.avatar_url;
+    const initials = name.split(' ').map(n => n[0]).slice(0, 2).join('').toUpperCase() || 'C';
+
+    const avatarHtml = avatar 
+      ? `<div class="forward-avatar"><img src="${escapeHtml(avatar)}" alt="${escapeHtml(name)}"></div>`
+      : `<div class="forward-avatar">${escapeHtml(initials)}</div>`;
+
+    itemEl.innerHTML = `
+      <div class="forward-conv-left">
+        ${avatarHtml}
+        <div class="forward-info">
+          <div class="forward-name-row">
+            <span class="forward-name">${escapeHtml(name)}</span>
+            <span class="forward-inbox-tag" id="fwd-inbox-${conv.id}">...</span>
+          </div>
+          <span class="forward-phone">${escapeHtml(phone || `Conversa #${conv.id}`)}</span>
+        </div>
+      </div>
+      <button type="button" class="btn-forward-send" title="Encaminhar mensagem para ${escapeHtml(name)}">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+      </button>
+    `;
+
+    // Asynchronously resolve inbox name badge
+    getInboxName(accId, conv.inbox_id).then(inboxName => {
+      const tag = itemEl.querySelector(`#fwd-inbox-${conv.id}`);
+      if (tag && inboxName) {
+        tag.textContent = inboxName.toUpperCase();
+      }
+    });
+
+    const sendBtn = itemEl.querySelector('.btn-forward-send');
+    if (sendBtn) {
+      sendBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        executeForwardMessage(conv);
+      });
+    }
+
+    itemEl.addEventListener('click', () => {
+      executeForwardMessage(conv);
+    });
+
+    elements.forwardConversationsList.appendChild(itemEl);
+  });
+}
+
+async function executeForwardMessage(targetConv) {
+  if (!currentMessageToForward || !targetConv) return;
+  const content = currentMessageToForward.content;
+  if (!content) {
+    showToast('Esta mensagem não possui conteúdo para encaminhar.', 'warning');
+    return;
+  }
+
+  const accId = currentAccountId || config.defaultAccount;
+  if (elements.forwardModal) elements.forwardModal.classList.add('hidden');
+
+  const senderName = targetConv.meta?.sender?.name || 'Cliente';
+  showToast(`Encaminhando para ${senderName}...`, 'info');
+
+  try {
+    // 1. Send the forwarded message to target conversation
+    const sendEndpoint = `/api/v1/accounts/${accId}/conversations/${targetConv.id}/messages`;
+    await chatwootFetch(sendEndpoint, {
+      method: 'POST',
+      body: JSON.stringify({
+        content: content,
+        message_type: 'outgoing',
+        private: false
+      })
+    });
+
+    // 2. If target conversation is resolved, re-open it to status 'open' so it appears on top
+    if (targetConv.status !== 'open') {
+      try {
+        const toggleEndpoint = `/api/v1/accounts/${accId}/conversations/${targetConv.id}/toggle_status`;
+        await chatwootFetch(toggleEndpoint, {
+          method: 'POST',
+          body: JSON.stringify({ status: 'open' })
+        });
+        targetConv.status = 'open';
+      } catch (toggleErr) {
+        console.warn('Could not re-open conversation on forward:', toggleErr);
+      }
+    }
+
+    playAppSound('send');
+    notifyMessageSent(targetConv.id, accId);
+    showToast(`Mensagem encaminhada para ${senderName}! 🚀`, 'success');
+
+    // Reload conversations list so the updated conversation appears at the top
+    await loadConversations();
+  } catch (err) {
+    console.error('Error forwarding message:', err);
+    showToast(`Erro ao encaminhar: ${err.message}`, 'error');
+  }
 }
 
 let isFocusingTargetMessage = false;

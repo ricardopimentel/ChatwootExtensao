@@ -57,13 +57,37 @@
       <section id="chats" class="tab-pane active">
         <!-- List View -->
         <div class="chats-list-view">
-          <div class="search-box">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="search-icon"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-            <input type="text" id="chats-search-input" placeholder="Buscar contatos ou mensagens...">
-            <button type="button" id="btn-chats-search-clear" class="search-clear-btn hidden" title="Limpar busca">&times;</button>
+          <!-- Search Box + Inbox Selector Pill on the SAME ROW -->
+          <div class="chats-search-row">
+            <div class="search-box">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="search-icon"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+              <input type="text" id="chats-search-input" placeholder="Buscar contatos ou mensagens...">
+              <button type="button" id="btn-chats-search-clear" class="search-clear-btn hidden" title="Limpar busca">&times;</button>
+            </div>
+
+            <!-- Inbox Selector Wrapper (Flutter style) -->
+            <div class="inbox-selector-wrapper">
+              <button type="button" class="btn-inbox-pill hidden" id="btn-inbox-pill" title="Filtrar por Caixa de Entrada">
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="inbox-pill-icon"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path></svg>
+                <span class="inbox-pill-text" id="inbox-pill-text">Todas as Caixas</span>
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="inbox-pill-arrow"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </button>
+
+              <!-- Popover Menu -->
+              <div class="inbox-dropdown-popover hidden" id="inbox-dropdown-popover">
+                <div class="inbox-dropdown-header">Selecionar Caixa</div>
+                <div class="inbox-dropdown-list" id="inbox-dropdown-list"></div>
+              </div>
+            </div>
           </div>
-          
+
           <div class="chats-filter-bar" id="chats-default-filter-bar">
+            <!-- Active inbox filter chip (matching Flutter app) -->
+            <button type="button" class="filter-chip inbox-active-chip hidden" id="btn-inbox-active-chip" title="Remover filtro de caixa">
+              <span class="inbox-chip-label" id="inbox-chip-label">📥 VESTIBULAR</span>
+              <span class="inbox-chip-close">&times;</span>
+            </button>
+
             <button class="filter-chip active" data-filter="progress" id="btn-filter-progress">
               Em Atendimento
               <span class="filter-badge hidden" id="badge-filter-progress">0</span>
@@ -323,6 +347,10 @@
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg>
               Responder
             </button>
+            <button type="button" class="msg-context-menu-item" id="btn-msg-forward">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><polyline points="15 17 20 12 15 7"></polyline><path d="M4 18v-2a4 4 0 0 1 4-4h12"></path></svg>
+              Encaminhar
+            </button>
             <button type="button" class="msg-context-menu-item" id="btn-msg-edit">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
               Editar
@@ -423,15 +451,8 @@
         <button class="btn btn-secondary btn-full-width" id="btn-reminder-back-to-chat" style="margin-bottom: 12px; display: none;">
           ← Voltar para o Chat
         </button>
-        <!-- Quick Reminder Form (inside Reminders tab) -->
-        <div class="quick-reminder-box">
-          <!-- Button to toggle the form -->
-          <button class="btn btn-secondary btn-full-width" id="btn-toggle-reminder-form" style="margin-bottom: 10px; display: flex; align-items: center; justify-content: center; gap: 8px;">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
-            Criar Lembrete da Conversa Atual
-          </button>
-          
-          <div id="quick-reminder-section" class="hidden">
+        <!-- Quick Reminder Form (hidden by default; opened from inside a chat or when editing) -->
+        <div id="quick-reminder-section" class="quick-reminder-box hidden">
             <!-- Warning if not on a Chatwoot conversation page -->
             <div id="not-chatwoot-warning" class="info-card warning">
               <div class="card-icon">⚠️</div>
@@ -442,10 +463,10 @@
               </div>
             </div>
 
-            <!-- Form if on a conversation page -->
-            <form id="save-current-form" class="app-form hidden" style="border-bottom: 1px solid var(--border-color); padding-bottom: 15px; margin-bottom: 15px;">
+            <!-- Form if on a conversation page or editing -->
+            <form id="save-current-form" class="app-form hidden" style="border-bottom: 1px solid var(--border-color); padding-bottom: 14px; margin-bottom: 14px;">
               <div class="form-group">
-                <label>Conversa Selecionada</label>
+                <label>Contato / Conversa</label>
                 <div class="url-display" id="current-conv-display">
                   <span class="conv-id">ID: #0000</span>
                   <span class="conv-url text-truncate">https://...</span>
@@ -459,7 +480,7 @@
               </div>
 
               <div class="form-group">
-                <label for="save-tag">Marcador / Tag</label>
+                <label for="save-tag">Marcador / Label</label>
                 <div class="tag-input-wrapper">
                   <input type="text" id="save-tag" placeholder="Ex: Pendente, Orçamento, Suporte">
                   <div class="suggestions-list" id="label-suggestions" style="display:none;"></div>
@@ -469,14 +490,23 @@
               </div>
 
               <div class="form-group">
-                <label for="save-notes">Notas / Observações</label>
+                <label for="save-visibility">Visibilidade do Lembrete</label>
+                <select id="save-visibility">
+                  <option value="private">🔒 Individual (Somente eu vejo)</option>
+                  <option value="shared">👥 Compartilhado (Todos os agentes veem)</option>
+                </select>
+                <span class="helper-text">Salvo diretamente no Contato do Chatwoot (sincroniza com o App).</span>
+              </div>
+
+              <div class="form-group">
+                <label for="save-notes">Descrição / Observações</label>
                 <textarea id="save-notes" rows="3" placeholder="Adicione detalhes sobre o motivo de retornar..."></textarea>
               </div>
 
               <div class="form-group checkbox-group">
                 <label class="checkbox-label">
                   <input type="checkbox" id="save-alarm-enable">
-                  Definir alarme?
+                  Adicionar alarme?
                 </label>
               </div>
 
@@ -485,28 +515,45 @@
                 <input type="datetime-local" id="save-alarm-datetime">
               </div>
 
-              <div class="form-actions">
-                <button type="submit" class="btn btn-primary" id="btn-save-current" style="width:100%;">
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
+              <div class="form-actions" style="display: flex; gap: 8px;">
+                <button type="button" class="btn btn-secondary" id="btn-cancel-reminder-form" style="flex: 0 0 auto;">
+                  Cancelar
+                </button>
+                <button type="submit" class="btn btn-primary" id="btn-save-current" style="flex: 1;">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
                   Salvar Lembrete
                 </button>
               </div>
             </form>
+        </div>
+
+        <!-- Linha 1: Busca + Ações Compactas (igual à área de Conversas) -->
+        <div class="chats-search-row reminders-search-row">
+          <div class="search-box">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="search-icon"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input type="text" id="search-input" placeholder="Buscar contato, título, label ou descrição...">
+          </div>
+          <div class="reminders-action-pills">
+            <button type="button" class="reminder-icon-btn" id="btn-sync-reminders" title="Sincronizar lembretes com o Chatwoot">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+            </button>
+            <button type="button" class="reminder-icon-btn" id="btn-export-reminders-csv" title="Exportar lista filtrada para CSV">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+            </button>
+            <button type="button" class="reminder-icon-btn primary" id="btn-bulk-from-reminders" title="Enviar mensagem em massa para os contatos filtrados">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+            </button>
           </div>
         </div>
 
-        <div class="reminders-toolbar" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-          <span style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">Seus Lembretes</span>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-export-reminders-csv" style="display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 4px 10px;" title="Exportar lembretes salvos para planilha CSV">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-            Exportar CSV
-          </button>
+        <!-- Linha 2: Botões de Filtro numa Única Linha (mesmo estilo da área de Conversas) -->
+        <div class="chats-filter-bar reminders-filter-bar">
+          <button type="button" class="filter-chip reminder-vis-filter active" data-vis="all">Todos</button>
+          <button type="button" class="filter-chip reminder-vis-filter" data-vis="private">Meus</button>
+          <button type="button" class="filter-chip reminder-vis-filter" data-vis="shared">Equipe</button>
+          <button type="button" class="filter-chip reminder-vis-filter" data-vis="completed">Concluídos</button>
         </div>
 
-        <div class="search-box">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="search-icon"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-          <input type="text" id="search-input" placeholder="Buscar por título, tag ou notas...">
-        </div>
         <div class="reminders-container" id="reminders-list">
           <!-- Dynamically populated -->
         </div>
@@ -603,41 +650,108 @@
         <!-- Sub-pane 2: Bulk Messaging (CSV) -->
         <div id="subpane-bulk" class="sub-tab-pane hidden">
           <form id="bulk-chat-form" class="app-form">
-            <div class="form-group">
-              <label for="bulk-chat-account">Conta Chatwoot</label>
-              <select id="bulk-chat-account" required>
-                <option value="">Carregando contas...</option>
-              </select>
+            <!-- Notice Banner for Bulk Execution Window (Visible during active sending) -->
+            <div class="bulk-running-notice hidden" id="bulk-running-notice">
+              <div class="bulk-notice-icon">⚠️</div>
+              <div class="bulk-notice-text">
+                <strong>Envio em massa em andamento!</strong>
+                <span>Mantenha esta janela aberta até a conclusão dos disparos. Você pode minimizá-la ou continuar usando o computador normalmente.</span>
+              </div>
             </div>
 
-            <div class="form-group">
-              <label for="bulk-chat-inbox">Canal / Caixa de Entrada</label>
-              <select id="bulk-chat-inbox" required>
-                <option value="">Selecione uma conta primeiro...</option>
-              </select>
+            <!-- Active Execution Summary Card (Visible during execution) -->
+            <div class="bulk-active-summary hidden" id="bulk-active-summary">
+              <div class="bulk-summary-badge-row">
+                <span class="bulk-summary-chip" id="bulk-summary-contacts-chip">📋 0 Contatos</span>
+                <span class="bulk-summary-chip" id="bulk-summary-inbox-chip">📥 Caixa de Envio</span>
+                <span class="bulk-summary-chip" id="bulk-summary-speed-chip">⚡ 15s - 30s delay</span>
+              </div>
             </div>
 
-            <!-- CSV Upload Dropzone -->
-            <div class="form-group">
-              <label>Arquivo CSV de Contatos</label>
-              <div class="csv-drop-zone" id="csv-drop-zone">
-                <input type="file" id="csv-file-input" accept=".csv,text/csv" class="hidden">
-                <div class="csv-drop-content" id="csv-drop-content">
-                  <div class="csv-drop-icon">📁</div>
-                  <p class="csv-drop-title">Clique para selecionar ou arraste o arquivo .CSV aqui</p>
-                  <p class="csv-drop-subtitle">O arquivo deve conter colunas com <strong>Nome</strong> e <strong>Telefone</strong></p>
+            <!-- Config Fields (Hidden during active execution mode) -->
+            <div id="bulk-config-card">
+              <div class="form-group">
+                <label for="bulk-chat-account">Conta Chatwoot</label>
+                <select id="bulk-chat-account" required>
+                  <option value="">Carregando contas...</option>
+                </select>
+              </div>
+
+              <div class="form-group">
+                <label for="bulk-chat-inbox">Canal / Caixa de Entrada</label>
+                <select id="bulk-chat-inbox" required>
+                  <option value="">Selecione uma conta primeiro...</option>
+                </select>
+              </div>
+
+              <!-- CSV Upload Dropzone -->
+              <div class="form-group">
+                <label>Arquivo CSV de Contatos</label>
+                <div class="csv-drop-zone" id="csv-drop-zone">
+                  <input type="file" id="csv-file-input" accept=".csv,text/csv" class="hidden">
+                  <div class="csv-drop-content" id="csv-drop-content">
+                    <div class="csv-drop-icon">📁</div>
+                    <p class="csv-drop-title">Clique para selecionar ou arraste o arquivo .CSV aqui</p>
+                    <p class="csv-drop-subtitle">O arquivo deve conter colunas com <strong>Nome</strong> e <strong>Telefone</strong></p>
+                  </div>
+                </div>
+                <div class="csv-loaded-badge hidden" id="csv-loaded-badge">
+                  <span id="csv-filename-text">contatos.csv</span>
+                  <button type="button" id="btn-remove-csv" class="btn-remove-csv-icon" title="Remover arquivo">&times;</button>
                 </div>
               </div>
-              <div class="csv-loaded-badge hidden" id="csv-loaded-badge">
-                <span id="csv-filename-text">contatos.csv</span>
-                <button type="button" id="btn-remove-csv" class="btn-remove-csv-icon" title="Remover arquivo">&times;</button>
+
+              <!-- Message Template Area -->
+              <div class="form-group" style="margin-top: 14px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                  <label for="bulk-message-template" style="margin-bottom: 0;">Texto da Mensagem</label>
+                  <div class="template-vars-chips">
+                    <button type="button" class="chip-var" data-var="{saudacao}" title="Insere Bom dia / Boa tarde / Boa noite conforme horário">{saudacao}</button>
+                    <button type="button" class="chip-var" data-var="{nome}" title="Insere o nome da pessoa">{nome}</button>
+                    <button type="button" class="chip-var" data-var="{telefone}" title="Insere o número do telefone">{telefone}</button>
+                  </div>
+                </div>
+                <textarea id="bulk-message-template" rows="4" placeholder="Ex: {saudacao}, {nome}! Temos uma promoção especial para você hoje..."></textarea>
+                <span class="helper-text">O texto personalizado pode incluir as variáveis acima. O sistema aplicará a saudação dinâmica baseada no horário do disparo.</span>
+              </div>
+
+              <!-- Live Message Preview Box -->
+              <div class="bulk-message-preview-card" id="bulk-message-preview-card">
+                <div class="preview-card-header">👁️ Pré-visualização do primeiro envio:</div>
+                <div class="preview-card-body" id="bulk-message-preview-text">
+                  <em>Selecione um arquivo CSV e digite a mensagem...</em>
+                </div>
+              </div>
+
+              <!-- Anti-Ban & Meta Compliance Settings -->
+              <div class="info-card" style="margin-top: 14px; background: rgba(59, 130, 246, 0.08); border-color: rgba(59, 130, 246, 0.25);">
+                <div class="card-body" style="padding: 10px 12px;">
+                  <h4 style="margin: 0 0 6px 0; font-size: 11.5px; color: var(--primary-color); display: flex; align-items: center; gap: 6px;">
+                    🛡️ Proteção Anti-Bloqueio (Segurança Meta / WhatsApp)
+                  </h4>
+                  <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                    <div style="flex: 1; min-width: 130px;">
+                      <label style="font-size: 10px; color: var(--text-secondary);">Delay entre mensagens (seg):</label>
+                      <div style="display: flex; gap: 4px; align-items: center; margin-top: 2px;">
+                        <input type="number" id="bulk-delay-min" value="15" min="5" max="120" style="width: 50px; padding: 3px 6px; font-size: 11px;">
+                        <span style="font-size: 10px; color: var(--text-secondary);">a</span>
+                        <input type="number" id="bulk-delay-max" value="30" min="5" max="180" style="width: 50px; padding: 3px 6px; font-size: 11px;">
+                      </div>
+                    </div>
+                    <div style="flex: 1; min-width: 130px;">
+                      <label style="font-size: 10px; color: var(--text-secondary);">Pausa a cada 10 mensagens:</label>
+                      <input type="number" id="bulk-batch-pause" value="60" min="10" max="600" style="width: 65px; padding: 3px 6px; font-size: 11px; margin-top: 2px;">
+                      <span style="font-size: 10px; color: var(--text-secondary);">seg</span>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 
-            <!-- CSV Preview Table Container -->
-            <div class="csv-preview-container hidden" id="csv-preview-container">
+            <!-- CSV Contacts Status Table Container (Always visible in execution mode) -->
+            <div class="csv-preview-container hidden" id="csv-preview-container" style="margin-top: 14px;">
               <div class="csv-preview-header">
-                <span>Contatos Identificados (<strong id="csv-contacts-count">0</strong>)</span>
+                <span>Fila de Contatos (<strong id="csv-contacts-count">0</strong>)</span>
               </div>
               <div class="csv-preview-scroll">
                 <table class="csv-preview-table">
@@ -653,52 +767,6 @@
                     <!-- Populated dynamically -->
                   </tbody>
                 </table>
-              </div>
-            </div>
-
-            <!-- Message Template Area -->
-            <div class="form-group" style="margin-top: 14px;">
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                <label for="bulk-message-template" style="margin-bottom: 0;">Texto da Mensagem</label>
-                <div class="template-vars-chips">
-                  <button type="button" class="chip-var" data-var="{saudacao}" title="Insere Bom dia / Boa tarde / Boa noite conforme horário">{saudacao}</button>
-                  <button type="button" class="chip-var" data-var="{nome}" title="Insere o nome da pessoa">{nome}</button>
-                  <button type="button" class="chip-var" data-var="{telefone}" title="Insere o número do telefone">{telefone}</button>
-                </div>
-              </div>
-              <textarea id="bulk-message-template" rows="4" placeholder="Ex: {saudacao}, {nome}! Temos uma promoção especial para você hoje..."></textarea>
-              <span class="helper-text">O texto personalizado pode incluir as variáveis acima. O sistema aplicará a saudação dinâmica baseada no horário do disparo.</span>
-            </div>
-
-            <!-- Live Message Preview Box -->
-            <div class="bulk-message-preview-card" id="bulk-message-preview-card">
-              <div class="preview-card-header">👁️ Pré-visualização do primeiro envio:</div>
-              <div class="preview-card-body" id="bulk-message-preview-text">
-                <em>Selecione um arquivo CSV e digite a mensagem...</em>
-              </div>
-            </div>
-
-            <!-- Anti-Ban & Meta Compliance Settings -->
-            <div class="info-card" style="margin-top: 14px; background: rgba(59, 130, 246, 0.08); border-color: rgba(59, 130, 246, 0.25);">
-              <div class="card-body" style="padding: 10px 12px;">
-                <h4 style="margin: 0 0 6px 0; font-size: 11.5px; color: var(--primary-color); display: flex; align-items: center; gap: 6px;">
-                  🛡️ Proteção Anti-Bloqueio (Segurança Meta / WhatsApp)
-                </h4>
-                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                  <div style="flex: 1; min-width: 130px;">
-                    <label style="font-size: 10px; color: var(--text-secondary);">Delay entre mensagens (seg):</label>
-                    <div style="display: flex; gap: 4px; align-items: center; margin-top: 2px;">
-                      <input type="number" id="bulk-delay-min" value="15" min="5" max="120" style="width: 50px; padding: 3px 6px; font-size: 11px;">
-                      <span style="font-size: 10px; color: var(--text-secondary);">a</span>
-                      <input type="number" id="bulk-delay-max" value="30" min="5" max="180" style="width: 50px; padding: 3px 6px; font-size: 11px;">
-                    </div>
-                  </div>
-                  <div style="flex: 1; min-width: 130px;">
-                    <label style="font-size: 10px; color: var(--text-secondary);">Pausa a cada 10 mensagens:</label>
-                    <input type="number" id="bulk-batch-pause" value="60" min="10" max="600" style="width: 65px; padding: 3px 6px; font-size: 11px; margin-top: 2px;">
-                    <span style="font-size: 10px; color: var(--text-secondary);">seg</span>
-                  </div>
-                </div>
               </div>
             </div>
 
@@ -724,6 +792,9 @@
               </button>
               <button type="button" class="btn btn-secondary hidden" id="btn-cancel-bulk" style="flex: 1; color: var(--danger);">
                 🛑 Cancelar
+              </button>
+              <button type="button" class="btn btn-primary hidden" id="btn-new-bulk-job" style="flex: 1;">
+                🔄 Novo Envio
               </button>
             </div>
           </form>
@@ -1177,6 +1248,39 @@
             <svg id="resolve-modal-confirm-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
             <span id="resolve-modal-confirm-text">Finalizar</span>
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Forward Message Modal -->
+    <div class="modal-backdrop hidden" id="forward-modal">
+      <div class="contact-info-card forward-modal-card">
+        <div class="contact-info-header forward-modal-header">
+          <div class="forward-modal-title-group">
+            <div class="forward-modal-icon-badge">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"></polyline><path d="M4 18v-2a4 4 0 0 1 4-4h12"></path></svg>
+            </div>
+            <h3>Encaminhar Mensagem</h3>
+          </div>
+          <button type="button" class="btn-modal-close" id="btn-forward-modal-close" title="Fechar">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+
+        <div class="forward-modal-body">
+          <!-- Search box -->
+          <div class="forward-search-box">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input type="text" id="forward-search-input" placeholder="Pesquisar conversa...">
+          </div>
+
+          <!-- Inbox filter chips (conditional, matching Flutter app) -->
+          <div class="forward-inbox-filter-chips hidden" id="forward-inbox-filter-chips"></div>
+
+          <!-- Target conversation list -->
+          <div class="forward-conversations-list" id="forward-conversations-list">
+            <!-- Dynamically populated -->
+          </div>
         </div>
       </div>
     </div>
