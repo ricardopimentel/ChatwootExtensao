@@ -267,6 +267,15 @@
               <div class="mention-picker-list" id="mention-picker-list"></div>
             </div>
 
+            <!-- Canned Responses / Quick Replies Popover (/) -->
+            <div class="canned-picker-popover hidden" id="canned-picker">
+              <div class="canned-picker-header">
+                <span>⚡ Mensagens Rápidas</span>
+                <button type="button" class="btn-canned-manage-inline" id="btn-canned-manage-inline">Gerenciar</button>
+              </div>
+              <div class="canned-picker-list" id="canned-picker-list"></div>
+            </div>
+
             <!-- Attachment Preview Bar -->
             <div class="attachment-preview-bar hidden" id="attachment-preview-bar">
               <div class="attachment-preview-list" id="attachment-preview-list"></div>
@@ -361,6 +370,10 @@
             <button type="button" class="msg-context-menu-item" id="btn-msg-copy">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               Copiar
+            </button>
+            <button type="button" class="msg-context-menu-item" id="btn-msg-save-canned" style="color: #93c5fd;">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+              Salvar como Mensagem Rápida
             </button>
             <button type="button" class="msg-context-menu-item" id="btn-msg-delete" style="color: var(--danger);">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
@@ -928,6 +941,18 @@
           </div>
         </form>
 
+        <!-- Section: Canned Responses (Quick Replies /) -->
+        <div class="settings-canned-section" style="margin-top: 20px; padding-top: 16px; border-top: 1px dashed var(--border-color);">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
+            <h3 class="section-title" style="font-size: 13px; font-weight: 700; color: var(--text-primary); margin: 0;">⚡ Mensagens Rápidas (/)</h3>
+          </div>
+          <p class="helper-text" style="font-size: 11px; color: var(--text-secondary); margin-bottom: 10px;">Digite <strong>/</strong> no editor de mensagens para inserir respostas prontas sincronizadas com o Chatwoot e o app Android.</p>
+          <button type="button" id="btn-open-canned-manager" class="btn btn-secondary" style="width: 100%; justify-content: center; gap: 6px; font-size: 12px;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+            Gerenciar Mensagens Rápidas
+          </button>
+        </div>
+
         <!-- Section: Extension Updates from GitHub -->
         <div class="settings-update-section" style="margin-top: 20px; padding-top: 16px; border-top: 1px dashed var(--border-color);">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
@@ -1293,6 +1318,60 @@
             <!-- Dynamically populated -->
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Save / Edit Canned Response Modal -->
+    <div class="modal-backdrop hidden" id="canned-response-modal">
+      <div class="contact-info-card" style="width: 350px; max-width: 94vw;">
+        <div class="contact-info-header">
+          <h3 id="canned-modal-title">⚡ Salvar Mensagem Rápida</h3>
+          <button type="button" class="btn-modal-close" id="btn-canned-modal-close" title="Fechar">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+        <div class="contact-info-body" style="align-items: stretch; gap: 10px; padding: 14px 16px;">
+          <div class="canned-field-group">
+            <label for="canned-shortcode-input" class="canned-field-label">Atalho (sem espaços)</label>
+            <div class="canned-shortcode-wrap">
+              <span class="canned-slash-prefix">/</span>
+              <input type="text" id="canned-shortcode-input" placeholder="ex: reingresso, boasvindas" autocomplete="off">
+            </div>
+          </div>
+          <div class="canned-field-group">
+            <label for="canned-content-input" class="canned-field-label">Texto da mensagem</label>
+            <textarea id="canned-content-input" rows="4" placeholder="Conteúdo que será inserido ao digitar /atalho..."></textarea>
+            <div class="canned-var-chips">
+              <button type="button" class="canned-var-chip" data-var="{{contact.name}}">+ Nome do contato</button>
+              <button type="button" class="canned-var-chip" data-var="{{contact.first_name}}">+ 1º nome</button>
+              <button type="button" class="canned-var-chip" data-var="{{agent.name}}">+ Meu nome</button>
+            </div>
+          </div>
+          <div class="canned-modal-error hidden" id="canned-modal-error"></div>
+        </div>
+        <div class="contact-info-footer" style="padding: 10px 16px; background-color: var(--bg-tertiary); border-top: 1px solid var(--border-color); display: flex; align-items: center; justify-content: flex-end; gap: 8px;">
+          <button type="button" class="btn btn-secondary btn-small" id="btn-canned-modal-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary btn-small" id="btn-canned-modal-save">⚡ Salvar</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Manage Canned Responses Modal -->
+    <div class="modal-backdrop hidden" id="canned-manager-modal">
+      <div class="contact-info-card" style="width: 370px; max-width: 95vw; max-height: 82vh; display: flex; flex-direction: column;">
+        <div class="contact-info-header">
+          <h3 style="display: flex; align-items: center; gap: 6px;">⚡ Mensagens Rápidas (/)</h3>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <button type="button" class="btn btn-primary btn-small" id="btn-canned-manager-new" style="padding: 4px 9px; font-size: 11px;">+ Nova</button>
+            <button type="button" class="btn-modal-close" id="btn-canned-manager-close" title="Fechar">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+            </button>
+          </div>
+        </div>
+        <div style="padding: 10px 14px 6px 14px;">
+          <input type="text" id="canned-manager-search" placeholder="Filtrar por /atalho ou texto..." autocomplete="off" style="width: 100%; background: var(--bg-tertiary); color: var(--text-primary); border: 1px solid var(--border-color); border-radius: 8px; padding: 7px 10px; font-size: 12px;">
+        </div>
+        <div class="canned-manager-list" id="canned-manager-list"></div>
       </div>
     </div>
 

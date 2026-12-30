@@ -244,6 +244,8 @@ const elements = {
   btnTogglePrivateNote: document.getElementById('btn-toggle-private-note'),
   mentionPicker: document.getElementById('mention-picker'),
   mentionPickerList: document.getElementById('mention-picker-list'),
+  cannedPicker: document.getElementById('canned-picker'),
+  cannedPickerList: document.getElementById('canned-picker-list'),
   mentionChipsBar: document.getElementById('mention-chips-bar'),
   mentionChipsList: document.getElementById('mention-chips-list'),
   contactInfoModal: document.getElementById('contact-info-modal'),
@@ -424,6 +426,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupAttachContactModal();
     setupContextMenuHandlers();
     setupForwardModalHandlers();
+    setupCannedResponsesHandlers();
     setupBulkMessaging();
     if (typeof setupNewChatContactSearch === 'function') {
       setupNewChatContactSearch();
@@ -1058,10 +1061,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     elements.btnTogglePrivateNote.addEventListener('click', togglePrivateNoteMode);
   }
 
-  // Agent Mention Event Listeners
+  // Agent Mention & Quick Replies (/) Event Listeners
   if (elements.chatReplyInput) {
     elements.chatReplyInput.addEventListener('input', handleChatInputForMentions);
     elements.chatReplyInput.addEventListener('keydown', handleChatKeydownForMentions);
+    elements.chatReplyInput.addEventListener('input', handleChatInputForCannedResponses);
+    elements.chatReplyInput.addEventListener('keydown', handleChatKeydownForCannedResponses);
   }
 
   // Contact Info Modal Handlers
@@ -1205,6 +1210,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   elements.chatReplyInput.addEventListener('keydown', (e) => {
+    if (elements.cannedPicker && !elements.cannedPicker.classList.contains('hidden')) {
+      return;
+    }
+    if (elements.mentionPicker && !elements.mentionPicker.classList.contains('hidden')) {
+      return;
+    }
     if (e.key === 'Enter') {
       if (!e.shiftKey) {
         e.preventDefault();
@@ -2133,7 +2144,14 @@ function setupSettingsHandlers() {
   // Handle Logout button click
   if (elements.btnLogout) {
     elements.btnLogout.addEventListener('click', async () => {
-      if (!confirm('Deseja realmente sair e remover a chave de acesso?')) return;
+      const ok = await showStyledConfirmModal({
+        title: 'Sair da Conta',
+        questionHtml: 'Deseja realmente sair e remover sua chave de acesso?',
+        hint: 'Você precisará fazer login novamente para usar a extensão.',
+        confirmText: 'Sair',
+        mode: 'danger'
+      });
+      if (!ok) return;
 
       config.token = '';
       await saveSettingsToStorage(config);
@@ -4246,8 +4264,15 @@ function togglePauseBulk() {
   }
 }
 
-function cancelBulkExecution() {
-  if (confirm('Tem certeza que deseja cancelar os envios restantes em massa?')) {
+async function cancelBulkExecution() {
+  const ok = await showStyledConfirmModal({
+    title: 'Cancelar Disparos',
+    questionHtml: 'Tem certeza que deseja cancelar os envios restantes em massa?',
+    hint: 'As mensagens já enviadas não serão afetadas.',
+    confirmText: 'Cancelar Envios',
+    mode: 'danger'
+  });
+  if (ok) {
     isBulkCancelled = true;
     isBulkPaused = false;
     isBulkRunning = false;
@@ -5045,11 +5070,76 @@ function highlightSearchTerm(text, query) {
 
 let searchDebounceTimeout = null;
 let apiSearchResults = [];
+let apiMessageSearchMatches = new Map(); // convId -> { content, messageId, createdAt }
+let apiTextMatchedConvIds = new Set(); // convIds retornados diretamente pela busca q= do servidor
+let isSearchingApi = false;
+let searchRequestSeq = 0;
 let lastSearchQuery = '';
 let currentSearchPage = 1;
 let isLoadingMoreSearch = false;
 let hasMoreSearchResults = true;
 let currentTotalSearchMatches = 0;
+
+function extractV2SearchMessages(res) {
+  if (!res) return [];
+  if (Array.isArray(res.payload?.messages)) return res.payload.messages;
+  if (Array.isArray(res.data?.payload?.messages)) return res.data.payload.messages;
+  if (Array.isArray(res.messages)) return res.messages;
+  if (Array.isArray(res.payload) && res.payload.length > 0 && res.payload[0]?.conversation_id !== undefined) {
+    return res.payload;
+  }
+  return [];
+}
+
+function normalizeV2SearchConversation(raw) {
+  if (!raw || !raw.id) return null;
+  if (raw.meta && raw.meta.sender) return raw;
+
+  const contact = raw.contact || raw.sender || {};
+  const msgObj = raw.message || raw.last_non_activity_message || null;
+  const lastActivity = msgObj?.created_at || raw.last_activity_at || raw.created_at || Math.floor(Date.now() / 1000);
+
+  return {
+    id: raw.id,
+    account_id: raw.account_id || Number(currentAccountId) || 0,
+    inbox_id: raw.inbox_id || raw.inbox?.id || 0,
+    inbox: raw.inbox || null,
+    status: raw.status || 'open',
+    unread_count: raw.unread_count || 0,
+    last_activity_at: typeof lastActivity === 'number' ? lastActivity : Math.floor(new Date(lastActivity).getTime() / 1000) || Math.floor(Date.now() / 1000),
+    meta: {
+      sender: {
+        id: contact.id,
+        name: contact.name || contact.phone_number || contact.email || 'Contato',
+        phone_number: contact.phone_number || '',
+        email: contact.email || '',
+        thumbnail: contact.thumbnail || contact.avatar_url || '',
+        avatar_url: contact.avatar_url || contact.thumbnail || ''
+      },
+      assignee: raw.agent || raw.assignee || null,
+      channel: raw.inbox?.channel_type || ''
+    },
+    last_non_activity_message: msgObj ? { content: msgObj.content || '', created_at: msgObj.created_at } : null,
+    messages: msgObj ? [msgObj] : []
+  };
+}
+
+function extractV2SearchConversations(res) {
+  if (!res) return [];
+  const rawList = Array.isArray(res.payload?.conversations)
+    ? res.payload.conversations
+    : (Array.isArray(res.data?.payload?.conversations) ? res.data.payload.conversations : []);
+  return rawList.map(normalizeV2SearchConversation).filter(Boolean);
+}
+
+async function fetchSingleConversationSafe(convId) {
+  try {
+    const res = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations/${convId}`);
+    if (res && res.id) return res;
+    if (res && res.payload && res.payload.id) return res.payload;
+  } catch (e) {}
+  return null;
+}
 
 async function loadMoreSearchPages(query) {
   if (!query || isLoadingMoreSearch || !currentAccountId || !hasMoreSearchResults) return;
@@ -5082,31 +5172,16 @@ async function loadMoreSearchPages(query) {
 
   try {
     currentSearchPage++;
-    const qEncoded = encodeURIComponent(query);
-    const pageConvsMap = new Map();
+    const pageResult = await performApiSearch(query, currentSearchPage);
+    const newConvs = pageResult.conversations || [];
 
-    // 1. Search conversations endpoint page N
-    try {
-      const searchRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations/search?q=${qEncoded}&page=${currentSearchPage}`);
-      const convs = extractConversationsArray(searchRes);
-      convs.forEach(c => { if (c && c.id) pageConvsMap.set(String(c.id), c); });
-    } catch (e) {}
+    pageResult.messageMatches.forEach((matchInfo, convIdStr) => {
+      if (!apiMessageSearchMatches.has(convIdStr)) {
+        apiMessageSearchMatches.set(convIdStr, matchInfo);
+      }
+    });
+    pageResult.textMatchedIds.forEach(convIdStr => apiTextMatchedConvIds.add(convIdStr));
 
-    // 2. Search conversations list endpoint page N with q
-    try {
-      const listRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations?status=all&q=${qEncoded}&page=${currentSearchPage}`);
-      const convs = extractConversationsArray(listRes);
-      convs.forEach(c => { if (c && c.id) pageConvsMap.set(String(c.id), c); });
-    } catch (e) {}
-
-    // 3. Load all conversations list page N
-    try {
-      const allRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations?status=all&page=${currentSearchPage}`);
-      const convs = extractConversationsArray(allRes);
-      convs.forEach(c => { if (c && c.id) pageConvsMap.set(String(c.id), c); });
-    } catch (e) {}
-
-    const newConvs = Array.from(pageConvsMap.values());
     if (newConvs.length > 0) {
       const existingMap = new Map();
       apiSearchResults.forEach(c => { if (c && c.id) existingMap.set(String(c.id), c); });
@@ -5126,16 +5201,16 @@ async function loadMoreSearchPages(query) {
       const actualAdded = countAfter - countBefore;
 
       if (actualAdded > 0) {
-        showToast(`${actualAdded} ${actualAdded === 1 ? 'nova mensagem adicionada' : 'novas mensagens adicionadas'}.`, 'success');
+        showToast(`${actualAdded} ${actualAdded === 1 ? 'novo resultado adicionado' : 'novos resultados adicionados'}.`, 'success');
       } else {
         hasMoreSearchResults = false;
-        showToast('Você chegou ao fim da lista. Não há mais mensagens para carregar.', 'info');
+        showToast('Você chegou ao fim da lista. Não há mais resultados para carregar.', 'info');
         filterAndRenderConversations();
         restoreScroll();
       }
     } else {
       hasMoreSearchResults = false;
-      showToast('Você chegou ao fim da lista. Não há mais mensagens para carregar.', 'info');
+      showToast('Você chegou ao fim da lista. Não há mais resultados para carregar.', 'info');
       filterAndRenderConversations();
       restoreScroll();
     }
@@ -5149,53 +5224,202 @@ async function loadMoreSearchPages(query) {
   }
 }
 
-async function performApiSearch(query) {
-  if (!query || query.length < 2 || !currentAccountId) return [];
-  
+async function performApiSearch(query, page = 1) {
+  if (!query || query.length < 2 || !currentAccountId) {
+    return { conversations: [], messageMatches: new Map(), textMatchedIds: new Set() };
+  }
+
+  const normalizedQuery = normalizeSearchString(query);
+  const qEncoded = encodeURIComponent(query.trim());
+  const resultsMap = new Map();
+  const messageMatches = new Map(); // String(convId) -> { content, messageId, createdAt }
+  const textMatchedIds = new Set();
+
+  // Build local cache index so we don't re-fetch conversations already in memory
+  const knownConvsMap = new Map();
+  [...openConversationsCache, ...fetchedConversations].forEach(c => {
+    if (c && c.id) knownConvsMap.set(String(c.id), c);
+  });
+
   try {
-    const qEncoded = encodeURIComponent(query);
-    const resultsMap = new Map();
+    // Run ALL Chatwoot search endpoints in parallel (V2 Messages + V2 Conversations + V1 Search + V1 List + Contacts)
+    const [v2MsgRes, v2ConvRes, v1SearchRes, v1ListRes, contactsRes] = await Promise.all([
+      chatwootFetch(`/api/v2/accounts/${currentAccountId}/search/messages?q=${qEncoded}&page=${page}`).catch(() => null),
+      chatwootFetch(`/api/v2/accounts/${currentAccountId}/search/conversations?q=${qEncoded}&page=${page}`).catch(() => null),
+      chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations/search?q=${qEncoded}&page=${page}`).catch(() => null),
+      chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations?status=all&q=${qEncoded}&page=${page}`).catch(() => null),
+      chatwootFetch(`/api/v1/accounts/${currentAccountId}/contacts/search?q=${qEncoded}&page=${page}`).catch(() => null)
+    ]);
 
-    // 1. Chatwoot Search Conversations Endpoint
-    try {
-      const searchRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations/search?q=${qEncoded}`);
-      const convs = extractConversationsArray(searchRes);
+    // Fallback: unified /api/v2/accounts/{id}/search if /search/messages returned nothing on page 1
+    let v2Messages = extractV2SearchMessages(v2MsgRes);
+    let v2Convs = extractV2SearchConversations(v2ConvRes);
+    if (page === 1 && v2Messages.length === 0 && v2Convs.length === 0) {
+      const v2Unified = await chatwootFetch(`/api/v2/accounts/${currentAccountId}/search?q=${qEncoded}`).catch(() => null);
+      if (v2Unified) {
+        v2Messages = extractV2SearchMessages(v2Unified);
+        v2Convs = extractV2SearchConversations(v2Unified);
+      }
+    }
+
+    // 1. V1 Conversations Search & List (status=all&q=...)
+    [v1SearchRes, v1ListRes].forEach(res => {
+      const convs = extractConversationsArray(res);
       convs.forEach(c => {
-        if (c && c.id) resultsMap.set(String(c.id), c);
+        if (c && c.id) {
+          const cid = String(c.id);
+          resultsMap.set(cid, c);
+          textMatchedIds.add(cid);
+        }
       });
-    } catch (e) {}
+    });
 
-    // 2. Chatwoot Search Conversations with q param on list
-    try {
-      const listRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations?status=all&q=${qEncoded}`);
-      const convs = extractConversationsArray(listRes);
-      convs.forEach(c => {
-        if (c && c.id) resultsMap.set(String(c.id), c);
-      });
-    } catch (e) {}
+    // 2. V2 Conversations Search
+    v2Convs.forEach(c => {
+      if (c && c.id) {
+        const cid = String(c.id);
+        if (!resultsMap.has(cid)) resultsMap.set(cid, c);
+        textMatchedIds.add(cid);
+      }
+    });
 
-    // 3. Chatwoot Search Contacts Endpoint
-    try {
-      const contactsRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/contacts/search?q=${qEncoded}`);
-      const contacts = Array.isArray(contactsRes) ? contactsRes : (contactsRes?.payload || contactsRes?.data || []);
-      if (Array.isArray(contacts) && contacts.length > 0) {
-        for (const contact of contacts.slice(0, 5)) {
-          if (!contact.id) continue;
-          try {
-            const contactConvsRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/contacts/${contact.id}/conversations`);
-            const convs = extractConversationsArray(contactConvsRes);
-            convs.forEach(c => {
-              if (c && c.id) resultsMap.set(String(c.id), c);
-            });
-          } catch (err) {}
+    // 3. V2 Messages Search (exact matching message text + messageId across ENTIRE history!)
+    const missingConvIdsToHydrate = [];
+    const fallbackMessageByConvId = new Map();
+
+    v2Messages.forEach(msg => {
+      if (!msg || !msg.conversation_id) return;
+      const cid = String(msg.conversation_id);
+      textMatchedIds.add(cid);
+      const content = (msg.content || '').trim();
+      if (content && !messageMatches.has(cid)) {
+        messageMatches.set(cid, {
+          content,
+          messageId: msg.id || null,
+          createdAt: msg.created_at || null
+        });
+      }
+      if (!resultsMap.has(cid)) {
+        if (knownConvsMap.has(cid)) {
+          resultsMap.set(cid, knownConvsMap.get(cid));
+        } else if (!fallbackMessageByConvId.has(cid)) {
+          fallbackMessageByConvId.set(cid, msg);
+          missingConvIdsToHydrate.push(cid);
         }
       }
-    } catch (e) {}
+    });
 
-    return Array.from(resultsMap.values());
+    // Hydrate conversations found by /v2/search/messages so we ALWAYS display the real customer (not the agent!)
+    if (missingConvIdsToHydrate.length > 0) {
+      const toFetch = missingConvIdsToHydrate.slice(0, 20);
+      const hydrated = await Promise.all(toFetch.map(cid => fetchSingleConversationSafe(cid)));
+      hydrated.forEach((conv, idx) => {
+        const cid = toFetch[idx];
+        if (conv && conv.id) {
+          resultsMap.set(cid, conv);
+        } else {
+          // Graceful fallback if single conversation endpoint fails
+          const msg = fallbackMessageByConvId.get(cid);
+          if (msg) {
+            const sender = msg.sender || {};
+            const isAgentSender = msg.message_type === 1 || sender.type === 'user';
+            const ts = typeof msg.created_at === 'number'
+              ? msg.created_at
+              : (msg.created_at ? Math.floor(new Date(msg.created_at).getTime() / 1000) : Math.floor(Date.now() / 1000));
+            resultsMap.set(cid, {
+              id: Number(cid) || cid,
+              account_id: Number(currentAccountId) || 0,
+              inbox_id: msg.inbox_id || 0,
+              status: 'open',
+              unread_count: 0,
+              last_activity_at: ts,
+              meta: {
+                sender: {
+                  id: isAgentSender ? null : sender.id,
+                  name: isAgentSender ? `Conversa #${cid}` : (sender.name || sender.phone_number || `Conversa #${cid}`),
+                  phone_number: isAgentSender ? '' : (sender.phone_number || ''),
+                  email: isAgentSender ? '' : (sender.email || ''),
+                  thumbnail: isAgentSender ? '' : (sender.thumbnail || sender.avatar_url || '')
+                }
+              },
+              last_non_activity_message: { content: msg.content || '' },
+              messages: [msg]
+            });
+          }
+        }
+      });
+    }
+
+    // 4. Contacts Search (parallel fetch of contact conversations)
+    const contacts = Array.isArray(contactsRes) ? contactsRes : (contactsRes?.payload || contactsRes?.data || []);
+    if (Array.isArray(contacts) && contacts.length > 0) {
+      const contactConvsArrays = await Promise.all(
+        contacts.slice(0, 10).map(contact => {
+          if (!contact || !contact.id) return Promise.resolve([]);
+          return chatwootFetch(`/api/v1/accounts/${currentAccountId}/contacts/${contact.id}/conversations`)
+            .then(extractConversationsArray)
+            .catch(() => []);
+        })
+      );
+      contactConvsArrays.forEach(convs => {
+        convs.forEach(c => {
+          if (c && c.id && !resultsMap.has(String(c.id))) {
+            resultsMap.set(String(c.id), c);
+          }
+        });
+      });
+    }
+
+    // 5. Fallback snippet hydration: if V1 returned a conversation for q= without V2 snippet
+    //    and neither contact fields nor last_non_activity_message contain the query,
+    //    fetch its messages to extract the exact matching snippet (capped at 8 convs).
+    const convsNeedingSnippet = [];
+    textMatchedIds.forEach(cid => {
+      if (messageMatches.has(cid)) return;
+      const conv = resultsMap.get(cid);
+      if (!conv) return;
+      const nameStr = normalizeSearchString(conv.meta?.sender?.name);
+      const phoneStr = normalizeSearchString(conv.meta?.sender?.phone_number);
+      const emailStr = normalizeSearchString(conv.meta?.sender?.email);
+      const lastMsgStr = normalizeSearchString(conv.last_non_activity_message?.content);
+      const matchesBasic = nameStr.includes(normalizedQuery) || phoneStr.includes(normalizedQuery) || emailStr.includes(normalizedQuery) || lastMsgStr.includes(normalizedQuery);
+      if (!matchesBasic) {
+        convsNeedingSnippet.push(cid);
+      }
+    });
+
+    if (convsNeedingSnippet.length > 0) {
+      await Promise.all(
+        convsNeedingSnippet.slice(0, 8).map(async (cid) => {
+          try {
+            const msgRes = await chatwootFetch(`/api/v1/accounts/${currentAccountId}/conversations/${cid}/messages`);
+            const msgs = Array.isArray(msgRes) ? msgRes : (msgRes?.payload || []);
+            if (Array.isArray(msgs)) {
+              for (let i = msgs.length - 1; i >= 0; i--) {
+                const m = msgs[i];
+                if (m && m.content && normalizeSearchString(m.content).includes(normalizedQuery)) {
+                  messageMatches.set(cid, {
+                    content: m.content.trim(),
+                    messageId: m.id || null,
+                    createdAt: m.created_at || null
+                  });
+                  break;
+                }
+              }
+            }
+          } catch (e) {}
+        })
+      );
+    }
+
+    return {
+      conversations: Array.from(resultsMap.values()),
+      messageMatches,
+      textMatchedIds
+    };
   } catch (err) {
     console.error('Error during API search:', err);
-    return [];
+    return { conversations: [], messageMatches, textMatchedIds };
   }
 }
 
@@ -5355,6 +5579,11 @@ function filterAndRenderConversations() {
 
     if (!normalizedQuery) {
       apiSearchResults = [];
+      apiMessageSearchMatches = new Map();
+      apiTextMatchedConvIds = new Set();
+      isSearchingApi = false;
+      searchRequestSeq++;
+      if (searchDebounceTimeout) clearTimeout(searchDebounceTimeout);
       lastSearchQuery = '';
       currentSearchPage = 1;
       hasMoreSearchResults = true;
@@ -5370,12 +5599,34 @@ function filterAndRenderConversations() {
 
     if (normalizedQuery !== lastSearchQuery) {
       hasMoreSearchResults = true;
+      apiSearchResults = [];
+      apiMessageSearchMatches = new Map();
+      apiTextMatchedConvIds = new Set();
+      currentSearchPage = 1;
     }
 
     // Show clear button & search filter category tabs bar
     if (elements.btnChatsSearchClear) elements.btnChatsSearchClear.classList.remove('hidden');
     if (elements.chatsDefaultFilterBar) elements.chatsDefaultFilterBar.classList.add('hidden');
     if (elements.chatsSearchFilterBar) elements.chatsSearchFilterBar.classList.remove('hidden');
+
+    // Trigger API search in background FIRST if query changed (so isSearchingApi is true during render!)
+    if (normalizedQuery.length >= 2 && normalizedQuery !== lastSearchQuery) {
+      lastSearchQuery = normalizedQuery;
+      isSearchingApi = true;
+      const reqId = ++searchRequestSeq;
+      if (searchDebounceTimeout) clearTimeout(searchDebounceTimeout);
+      searchDebounceTimeout = setTimeout(async () => {
+        const res = await performApiSearch(query, 1);
+        if (reqId !== searchRequestSeq) return;
+        apiSearchResults = res.conversations || [];
+        apiMessageSearchMatches = res.messageMatches || new Map();
+        apiTextMatchedConvIds = res.textMatchedIds || new Set();
+        hasMoreSearchResults = apiSearchResults.length > 0;
+        isSearchingApi = false;
+        filterAndRenderConversations();
+      }, 300);
+    }
 
     // Merge all available conversation sources for deep search across ALL conversations (open and resolved)
     const mergedMap = new Map();
@@ -5388,12 +5639,15 @@ function filterAndRenderConversations() {
     const combinedList = Array.from(mergedMap.values());
 
     const contactsMatches = [];
-    const conversationsMatches = [];
     const messagesMatches = [];
 
     combinedList.forEach(item => {
       if (!item) return;
+      if (selectedInboxFilterId !== null && String(item.inbox_id) !== String(selectedInboxFilterId)) {
+        return;
+      }
 
+      const cidStr = String(item.id);
       const contactName = normalizeSearchString(item.meta?.sender?.name);
       const contactPhone = normalizeSearchString(item.meta?.sender?.phone_number);
       const contactEmail = normalizeSearchString(item.meta?.sender?.email);
@@ -5409,33 +5663,62 @@ function filterAndRenderConversations() {
       const lastMsgMatch = lastNonActMsg.includes(normalizedQuery);
 
       let matchingMsgContent = null;
-      if (lastMsgMatch && item.last_non_activity_message?.content) {
+      let matchingMsgId = null;
+
+      // 1. Prioritize exact match returned by Chatwoot V2 /search/messages or V1 snippet hydration
+      const apiMsgMatch = apiMessageSearchMatches.get(cidStr);
+      if (apiMsgMatch && apiMsgMatch.content) {
+        matchingMsgContent = apiMsgMatch.content;
+        matchingMsgId = apiMsgMatch.messageId || null;
+      }
+
+      // 2. Local check on last_non_activity_message and inline messages array
+      if (!matchingMsgContent && lastMsgMatch && item.last_non_activity_message?.content) {
         matchingMsgContent = item.last_non_activity_message.content;
       }
 
-      if (Array.isArray(item.messages)) {
+      if (!matchingMsgContent && Array.isArray(item.messages)) {
         for (let i = item.messages.length - 1; i >= 0; i--) {
           const msg = item.messages[i];
           if (msg && msg.content) {
             const normContent = normalizeSearchString(msg.content);
             if (normContent.includes(normalizedQuery)) {
               matchingMsgContent = msg.content;
+              matchingMsgId = msg.id || null;
               break;
             }
           }
         }
       }
 
-      if (nameMatch || phoneMatch || emailMatch || idMatch || channelMatch) {
+      const isContactMatch = nameMatch || phoneMatch || emailMatch || idMatch || channelMatch;
+
+      // 3. NEVER discard conversations returned directly by Chatwoot's server-side q= search!
+      if (!matchingMsgContent && !isContactMatch && apiTextMatchedConvIds.has(cidStr)) {
+        matchingMsgContent = `Mensagem com "${rawQuery.trim()}" encontrada nesta conversa`;
+      }
+
+      if (isContactMatch) {
         const cloned = Object.assign({}, item, { _searchMatch: { type: 'contact' } });
         contactsMatches.push(cloned);
       }
 
       if (matchingMsgContent) {
-        const cloned = Object.assign({}, item, { _searchMatch: { type: 'message', content: matchingMsgContent } });
+        const cloned = Object.assign({}, item, {
+          _searchMatch: {
+            type: 'message',
+            content: matchingMsgContent,
+            messageId: matchingMsgId,
+            isGenericHint: matchingMsgContent.startsWith('Mensagem com "')
+          }
+        });
         messagesMatches.push(cloned);
       }
     });
+
+    const sortByActivityDesc = (a, b) => (b.last_activity_at || b.timestamp || 0) - (a.last_activity_at || a.timestamp || 0);
+    contactsMatches.sort(sortByActivityDesc);
+    messagesMatches.sort(sortByActivityDesc);
 
     const cCount = contactsMatches.length;
     const mCount = messagesMatches.length;
@@ -5474,19 +5757,6 @@ function filterAndRenderConversations() {
         contacts: contactsMatches,
         messages: messagesMatches
       }, currentAccountId, rawQuery.trim());
-    }
-
-    // Trigger API search in background if query changed
-    if (normalizedQuery.length >= 2 && normalizedQuery !== lastSearchQuery) {
-      lastSearchQuery = normalizedQuery;
-      if (searchDebounceTimeout) clearTimeout(searchDebounceTimeout);
-      searchDebounceTimeout = setTimeout(async () => {
-        const apiConvs = await performApiSearch(query);
-        if (apiConvs.length > 0) {
-          apiSearchResults = apiConvs;
-          filterAndRenderConversations();
-        }
-      }, 350);
     }
   } catch (err) {
     console.error('Error filtering conversations:', err);
@@ -5554,7 +5824,9 @@ function createConversationCardElement(item, accountId, searchQuery, openIds) {
   let isMatchSnippet = false;
 
   if (item._searchMatch && item._searchMatch.type === 'message' && item._searchMatch.content) {
-    lastMsgText = `💬 "${item._searchMatch.content}"`;
+    lastMsgText = item._searchMatch.isGenericHint
+      ? `💬 ${item._searchMatch.content}`
+      : `💬 "${item._searchMatch.content}"`;
     isMatchSnippet = true;
   } else if (lastMsgObj) {
     lastMsgText = lastMsgObj.content || 'Nova mensagem (mídia/anexo)';
@@ -5632,7 +5904,8 @@ function createConversationCardElement(item, accountId, searchQuery, openIds) {
   `;
 
   card.addEventListener('click', () => {
-    openConversationInWindow(item.id, effectiveDisplayName, accountId, item.inbox_id);
+    const targetMsgId = item._searchMatch?.messageId || null;
+    openConversationInWindow(item.id, effectiveDisplayName, accountId, item.inbox_id, targetMsgId);
   });
 
   return card;
@@ -5645,9 +5918,12 @@ async function renderConversationsList(data, accountId, searchQuery = '') {
     // Search results banner
     let bannerEl = elements.chatsList.parentElement ? elements.chatsList.parentElement.querySelector('.search-results-banner') : null;
     if (searchQuery) {
+      const searchingBadge = isSearchingApi
+        ? ` <span style="display:inline-flex; align-items:center; gap:5px; margin-left:6px; font-size:11px; color:var(--accent-color);"><span class="spinner" style="width:10px; height:10px; border-width:2px; margin:0;"></span>Buscando...</span>`
+        : '';
       const bannerHtml = `
         <div class="search-results-banner">
-          <span>🔍 "${escapeHtml(searchQuery)}"</span>
+          <span>🔍 "${escapeHtml(searchQuery)}"${searchingBadge}</span>
         </div>
       `;
       if (bannerEl) {
@@ -5665,6 +5941,16 @@ async function renderConversationsList(data, accountId, searchQuery = '') {
       const totalMatches = contacts.length + messages.length;
 
       if (totalMatches === 0) {
+        if (isSearchingApi) {
+          elements.chatsList.innerHTML = `
+            <div class="empty-state">
+              <div class="spinner" style="width: 28px; height: 28px; border: 3px solid var(--border-color); border-top-color: var(--accent-color); margin-bottom: 12px;"></div>
+              <h3>Buscando conversas e mensagens...</h3>
+              <p>Pesquisando "${escapeHtml(searchQuery)}" em todo o histórico do Chatwoot.</p>
+            </div>
+          `;
+          return;
+        }
         elements.chatsList.innerHTML = `
           <div class="empty-state">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
@@ -5738,6 +6024,16 @@ async function renderConversationsList(data, accountId, searchQuery = '') {
     const safeConversations = conversations.filter(c => c && c.id);
 
     if (safeConversations.length === 0) {
+      if (searchQuery && isSearchingApi) {
+        elements.chatsList.innerHTML = `
+          <div class="empty-state">
+            <div class="spinner" style="width: 28px; height: 28px; border: 3px solid var(--border-color); border-top-color: var(--accent-color); margin-bottom: 12px;"></div>
+            <h3>Buscando conversas e mensagens...</h3>
+            <p>Pesquisando "${escapeHtml(searchQuery)}" em todo o histórico do Chatwoot.</p>
+          </div>
+        `;
+        return;
+      }
       elements.chatsList.innerHTML = `
         <div class="empty-state">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
@@ -6065,6 +6361,7 @@ function openConversationChat(conversationId, contactName, accountId, inboxId, t
   });
 
   loadChatMessages(accountId, conversationId);
+  fetchCannedResponses(accountId);
 
   if (chatPollInterval) {
     clearInterval(chatPollInterval);
@@ -7082,7 +7379,14 @@ function openReminderInfoModal(reminders) {
       const btnDel = itemEl.querySelector('.btn-delete-modal-reminder');
       if (btnDel) {
         btnDel.addEventListener('click', async () => {
-          if (confirm('Deseja excluir este lembrete?')) {
+          const ok = await showStyledConfirmModal({
+            title: 'Excluir Lembrete',
+            questionHtml: 'Deseja realmente excluir este lembrete?',
+            hint: 'O alarme agendado também será cancelado.',
+            confirmText: 'Excluir',
+            mode: 'danger'
+          });
+          if (ok) {
             await deleteReminder(rem.id);
             itemEl.remove();
             const updated = findRemindersForChat(currentActiveChat);
@@ -7723,6 +8027,103 @@ function openConversationFromMention(item) {
 }
 
 const sentTranscriptsSet = new Set();
+
+function showStyledConfirmModal({
+  title = 'Confirmar ação',
+  questionHtml = 'Deseja continuar?',
+  hint = '',
+  confirmText = 'Confirmar',
+  mode = 'danger' // 'danger' | 'resolve' | 'reopen'
+} = {}) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('resolve-confirm-modal');
+    if (!modal) {
+      const plain = questionHtml.replace(/<[^>]+>/g, '');
+      resolve(window.confirm(plain));
+      return;
+    }
+
+    const titleEl = document.getElementById('resolve-modal-title');
+    const badgeEl = document.getElementById('resolve-modal-badge');
+    const questionEl = document.getElementById('resolve-modal-question');
+    const hintEl = document.getElementById('resolve-modal-hint');
+    const confirmBtn = document.getElementById('btn-resolve-modal-confirm');
+    const confirmTextEl = document.getElementById('resolve-modal-confirm-text');
+    const confirmIcon = document.getElementById('resolve-modal-confirm-icon');
+    const cancelBtn = document.getElementById('btn-resolve-modal-cancel');
+    const closeBtn = document.getElementById('btn-resolve-modal-close');
+
+    if (titleEl) titleEl.textContent = title;
+    if (questionEl) questionEl.innerHTML = questionHtml;
+    if (hintEl) {
+      hintEl.textContent = hint || '';
+      hintEl.style.display = hint ? '' : 'none';
+    }
+    if (confirmTextEl) confirmTextEl.textContent = confirmText;
+
+    const trashSvg = '<polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line>';
+    const checkSvg = '<polyline points="20 6 9 17 4 12"></polyline>';
+    const reopenSvg = '<path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>';
+
+    const iconInner = mode === 'danger' ? trashSvg : (mode === 'reopen' ? reopenSvg : checkSvg);
+    const badgeClass = mode === 'danger' ? 'danger-mode' : (mode === 'reopen' ? 'reopen-mode' : 'resolve-mode');
+    const btnClass = mode === 'danger' ? 'danger-btn' : (mode === 'reopen' ? 'reopen-btn' : 'resolve-btn');
+
+    if (badgeEl) {
+      badgeEl.className = `resolve-modal-icon-badge ${badgeClass}`;
+      badgeEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">${iconInner}</svg>`;
+    }
+    if (confirmBtn) {
+      confirmBtn.className = `btn resolve-modal-btn-confirm ${btnClass}`;
+    }
+    if (confirmIcon) {
+      confirmIcon.innerHTML = iconInner;
+    }
+
+    modal.classList.remove('hidden');
+
+    let isDone = false;
+    function cleanup(result) {
+      if (isDone) return;
+      isDone = true;
+      modal.classList.add('hidden');
+      confirmBtn?.removeEventListener('click', onConfirm);
+      cancelBtn?.removeEventListener('click', onCancel);
+      closeBtn?.removeEventListener('click', onCancel);
+      modal.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKeyDown);
+      resolve(result);
+    }
+
+    function onConfirm(e) {
+      if (e) { e.preventDefault(); e.stopPropagation(); }
+      cleanup(true);
+    }
+    function onCancel(e) {
+      if (e) { e.preventDefault(); e.stopPropagation(); }
+      cleanup(false);
+    }
+    function onBackdrop(e) {
+      if (e.target === modal) {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup(false);
+      }
+    }
+    function onKeyDown(e) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cleanup(false);
+      }
+    }
+
+    confirmBtn?.addEventListener('click', onConfirm);
+    cancelBtn?.addEventListener('click', onCancel);
+    closeBtn?.addEventListener('click', onCancel);
+    modal.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKeyDown);
+  });
+}
 
 function showResolveConfirmModal(contactName, isResolved) {
   return new Promise((resolve) => {
@@ -9289,12 +9690,17 @@ function setupLightboxHandlers() {
 
         activeContextMessage = { id: msgId, content: msgContent, senderName: senderName };
 
-        // Hide Edit & Delete options for incoming messages
+        // Hide Edit, Delete & Save Quick Reply options for incoming messages
         const isOutgoing = bubble.classList.contains('outgoing');
         const btnEdit = document.getElementById('btn-msg-edit');
         const btnDelete = document.getElementById('btn-msg-delete');
+        const btnSaveCanned = document.getElementById('btn-msg-save-canned');
         if (btnEdit) btnEdit.style.display = isOutgoing ? 'flex' : 'none';
         if (btnDelete) btnDelete.style.display = isOutgoing ? 'flex' : 'none';
+        if (btnSaveCanned) {
+          const hasText = Boolean(msgContent && msgContent.trim().length > 0);
+          btnSaveCanned.style.display = (isOutgoing && hasText) ? 'flex' : 'none';
+        }
 
         // Position and show dropdown menu
         const menu = document.getElementById('msg-context-menu');
@@ -9752,6 +10158,24 @@ function setupContextMenuHandlers() {
     menu.classList.add('hidden');
   });
 
+  // Handle "Salvar como Mensagem Rápida" option click
+  const saveCannedBtn = document.getElementById('btn-msg-save-canned');
+  if (saveCannedBtn) {
+    saveCannedBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (!activeContextMessage) return;
+      menu.classList.add('hidden');
+      const cleaned = (activeContextMessage.content || '')
+        .replace(/\[@?([^\]]+)\]\(mention:\/\/[^\)]+\)/g, '@$1')
+        .trim();
+      if (!cleaned) {
+        showToast('Esta mensagem não possui texto para salvar.', 'info');
+        return;
+      }
+      openCannedResponseModal({ initialContent: cleaned });
+    });
+  }
+
   // Handle "Encaminhar" option click
   const forwardBtn = document.getElementById('btn-msg-forward');
   if (forwardBtn) {
@@ -9768,15 +10192,21 @@ function setupContextMenuHandlers() {
     e.preventDefault();
     if (!activeContextMessage) return;
 
-    const confirmDelete = confirm('Tem certeza que deseja excluir esta mensagem?');
-    if (!confirmDelete) {
-      menu.classList.add('hidden');
-      return;
-    }
+    const msgToDelete = activeContextMessage;
+    menu.classList.add('hidden');
+
+    const confirmDelete = await showStyledConfirmModal({
+      title: 'Excluir Mensagem',
+      questionHtml: 'Tem certeza que deseja excluir esta mensagem?',
+      hint: 'Esta ação não poderá ser desfeita na conversa.',
+      confirmText: 'Excluir',
+      mode: 'danger'
+    });
+    if (!confirmDelete) return;
 
     const { accountId, id: conversationId } = currentActiveChat;
     try {
-      const endpoint = `/api/v1/accounts/${accountId}/conversations/${conversationId}/messages/${activeContextMessage.id}`;
+      const endpoint = `/api/v1/accounts/${accountId}/conversations/${conversationId}/messages/${msgToDelete.id}`;
       await chatwootFetch(endpoint, {
         method: 'DELETE'
       });
@@ -9786,8 +10216,6 @@ function setupContextMenuHandlers() {
     } catch (err) {
       console.error('Error deleting message:', err);
       showToast(`Erro ao excluir: ${err.message}`, 'error');
-    } finally {
-      menu.classList.add('hidden');
     }
   });
 }
@@ -11062,6 +11490,557 @@ function updateMentionChipsUI() {
   });
 
   elements.mentionChipsBar.classList.remove('hidden');
+}
+
+// =========================================================================
+// MENSAGENS RÁPIDAS (CANNED RESPONSES - ATALHO "/" E SALVAR MENSAGEM)
+// =========================================================================
+let cannedResponsesCache = [];
+let cannedCacheAccountId = null;
+let filteredCannedList = [];
+let selectedCannedIndex = 0;
+let cannedMatchStart = -1;
+let cannedMatchEnd = -1;
+let editingCannedItem = null;
+
+function getActiveAccountIdForCanned() {
+  return (currentActiveChat && currentActiveChat.accountId) || currentAccountId || config.defaultAccount || null;
+}
+
+function getCannedStorageKey(accountId) {
+  return `cannedResponsesCache_${accountId}`;
+}
+
+async function loadCachedCannedResponses(accountId) {
+  if (!accountId) return [];
+  return new Promise((resolve) => {
+    const key = getCannedStorageKey(accountId);
+    chrome.storage.local.get([key], (res) => {
+      const arr = res && Array.isArray(res[key]) ? res[key] : [];
+      resolve(arr);
+    });
+  });
+}
+
+function saveCachedCannedResponses(accountId, items) {
+  if (!accountId) return;
+  const key = getCannedStorageKey(accountId);
+  chrome.storage.local.set({ [key]: items });
+}
+
+async function fetchCannedResponses(accountId, forceRefresh = false) {
+  const accId = accountId || getActiveAccountIdForCanned();
+  if (!accId) return [];
+
+  if (!forceRefresh && String(cannedCacheAccountId) === String(accId) && cannedResponsesCache.length > 0) {
+    return cannedResponsesCache;
+  }
+
+  // Instant load from local cache
+  if (String(cannedCacheAccountId) !== String(accId) || cannedResponsesCache.length === 0) {
+    const cached = await loadCachedCannedResponses(accId);
+    if (cached.length > 0) {
+      cannedResponsesCache = cached;
+      cannedCacheAccountId = String(accId);
+    }
+  }
+
+  try {
+    const res = await chatwootFetch(`/api/v1/accounts/${accId}/canned_responses`);
+    const rawList = Array.isArray(res) ? res : (res?.payload || res?.data || []);
+    if (Array.isArray(rawList)) {
+      const parsed = rawList
+        .filter(item => item && (item.short_code || item.shortCode))
+        .map(item => ({
+          id: item.id,
+          short_code: String(item.short_code || item.shortCode || '').trim(),
+          content: String(item.content || '')
+        }))
+        .sort((a, b) => a.short_code.toLowerCase().localeCompare(b.short_code.toLowerCase()));
+      cannedResponsesCache = parsed;
+      cannedCacheAccountId = String(accId);
+      saveCachedCannedResponses(accId, parsed);
+      return parsed;
+    }
+  } catch (err) {
+    console.warn('[Canned Responses] Failed to fetch from API:', err);
+  }
+
+  return cannedResponsesCache;
+}
+
+function resolveCannedVariables(content) {
+  let text = String(content || '');
+  const contactName = (currentActiveChat && currentActiveChat.contactName ? currentActiveChat.contactName : '').trim();
+  const contactFirst = contactName ? contactName.split(/\s+/)[0] : '';
+  const agentName = (typeof currentUserNameCache === 'string' ? currentUserNameCache : '').trim();
+  const agentFirst = agentName ? agentName.split(/\s+/)[0] : '';
+
+  if (contactName) {
+    text = text
+      .replace(/\{\{\s*contact\.name\s*\}\}/gi, contactName)
+      .replace(/\{\{\s*contact\.first_name\s*\}\}/gi, contactFirst);
+  }
+  if (agentName) {
+    text = text
+      .replace(/\{\{\s*agent\.name\s*\}\}/gi, agentName)
+      .replace(/\{\{\s*agent\.first_name\s*\}\}/gi, agentFirst);
+  }
+  return text;
+}
+
+function hideCannedPicker() {
+  if (elements.cannedPicker) {
+    elements.cannedPicker.classList.add('hidden');
+  }
+}
+
+async function handleChatInputForCannedResponses() {
+  const input = elements.chatReplyInput;
+  if (!input || !elements.cannedPicker) return;
+
+  const val = input.value;
+  const cursorPos = input.selectionStart;
+  const textBeforeCursor = val.slice(0, cursorPos);
+
+  // Trigger "/" only at start of text or after whitespace (never inside URLs or dates)
+  const match = textBeforeCursor.match(/(?:^|\s)(\/[^\s]*)$/);
+  if (!match) {
+    hideCannedPicker();
+    return;
+  }
+
+  const slashToken = match[1];
+  const query = slashToken.slice(1);
+  cannedMatchEnd = cursorPos;
+  cannedMatchStart = cursorPos - slashToken.length;
+
+  const accId = getActiveAccountIdForCanned();
+  if (accId && (String(cannedCacheAccountId) !== String(accId) || cannedResponsesCache.length === 0)) {
+    await fetchCannedResponses(accId);
+  }
+
+  const normQ = normalizeSearchString(query);
+  if (!normQ) {
+    filteredCannedList = [...cannedResponsesCache];
+  } else {
+    const prefixMatches = [];
+    const partialMatches = [];
+    cannedResponsesCache.forEach(item => {
+      const sc = normalizeSearchString(item.short_code);
+      const body = normalizeSearchString(item.content);
+      if (sc.startsWith(normQ)) {
+        prefixMatches.push(item);
+      } else if (sc.includes(normQ) || body.includes(normQ)) {
+        partialMatches.push(item);
+      }
+    });
+    filteredCannedList = [...prefixMatches, ...partialMatches];
+  }
+
+  selectedCannedIndex = 0;
+  renderCannedPicker(filteredCannedList, query);
+  if (elements.mentionPicker) elements.mentionPicker.classList.add('hidden');
+  elements.cannedPicker.classList.remove('hidden');
+}
+
+function renderCannedPicker(items, query = '') {
+  if (!elements.cannedPickerList) return;
+
+  if (!items || items.length === 0) {
+    elements.cannedPickerList.innerHTML = `
+      <div class="canned-picker-empty">
+        <span>${query ? `Nenhum atalho para "/${escapeHtml(query)}".` : 'Nenhuma mensagem rápida cadastrada ainda.'}</span>
+        <button type="button" class="btn-canned-manage-inline" id="btn-canned-create-inline">+ Criar</button>
+      </div>
+    `;
+    const btnCreate = document.getElementById('btn-canned-create-inline');
+    if (btnCreate) {
+      btnCreate.addEventListener('click', (e) => {
+        e.preventDefault();
+        hideCannedPicker();
+        openCannedResponseModal({ initialShortCode: query });
+      });
+    }
+    return;
+  }
+
+  elements.cannedPickerList.innerHTML = items.map((item, idx) => `
+    <div class="canned-picker-item ${idx === selectedCannedIndex ? 'selected' : ''}" data-index="${idx}">
+      <span class="canned-code-badge">/${escapeHtml(item.short_code)}</span>
+      <span class="canned-preview-text">${escapeHtml(item.content)}</span>
+    </div>
+  `).join('');
+
+  elements.cannedPickerList.querySelectorAll('.canned-picker-item').forEach(el => {
+    el.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const idx = parseInt(el.getAttribute('data-index'), 10);
+      if (filteredCannedList[idx]) {
+        insertCannedResponse(filteredCannedList[idx]);
+      }
+    });
+  });
+}
+
+function updateSelectedCannedItem() {
+  if (!elements.cannedPickerList) return;
+  const rows = elements.cannedPickerList.querySelectorAll('.canned-picker-item');
+  rows.forEach((row, idx) => {
+    if (idx === selectedCannedIndex) {
+      row.classList.add('selected');
+      row.scrollIntoView({ block: 'nearest' });
+    } else {
+      row.classList.remove('selected');
+    }
+  });
+}
+
+function handleChatKeydownForCannedResponses(e) {
+  if (!elements.cannedPicker || elements.cannedPicker.classList.contains('hidden')) return;
+
+  if (e.key === 'ArrowDown') {
+    if (filteredCannedList.length > 0) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      selectedCannedIndex = (selectedCannedIndex + 1) % filteredCannedList.length;
+      updateSelectedCannedItem();
+    }
+  } else if (e.key === 'ArrowUp') {
+    if (filteredCannedList.length > 0) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      selectedCannedIndex = (selectedCannedIndex - 1 + filteredCannedList.length) % filteredCannedList.length;
+      updateSelectedCannedItem();
+    }
+  } else if (e.key === 'Enter' || e.key === 'Tab') {
+    if (filteredCannedList[selectedCannedIndex]) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      insertCannedResponse(filteredCannedList[selectedCannedIndex]);
+    }
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    hideCannedPicker();
+  }
+}
+
+function insertCannedResponse(item) {
+  const input = elements.chatReplyInput;
+  if (!input || !item) return;
+
+  const val = input.value;
+  const resolved = resolveCannedVariables(item.content);
+  const start = Math.max(0, Math.min(cannedMatchStart, val.length));
+  const end = Math.max(start, Math.min(cannedMatchEnd, val.length));
+
+  const newText = val.slice(0, start) + resolved + val.slice(end);
+  const newCursor = start + resolved.length;
+  input.value = newText;
+  input.setSelectionRange(newCursor, newCursor);
+  input.focus();
+  hideCannedPicker();
+  adjustChatReplyInputHeight();
+}
+
+function openCannedResponseModal({ initialContent = '', initialShortCode = '', editingItem = null } = {}) {
+  const modal = document.getElementById('canned-response-modal');
+  const titleEl = document.getElementById('canned-modal-title');
+  const shortInput = document.getElementById('canned-shortcode-input');
+  const contentInput = document.getElementById('canned-content-input');
+  const errEl = document.getElementById('canned-modal-error');
+  if (!modal || !shortInput || !contentInput) return;
+
+  editingCannedItem = editingItem || null;
+  if (titleEl) {
+    titleEl.textContent = editingCannedItem ? '⚡ Editar Mensagem Rápida' : '⚡ Salvar Mensagem Rápida';
+  }
+  shortInput.value = editingCannedItem ? editingCannedItem.short_code : (initialShortCode || '');
+  contentInput.value = editingCannedItem ? editingCannedItem.content : (initialContent || '');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+
+  modal.classList.remove('hidden');
+  setTimeout(() => shortInput.focus(), 60);
+}
+
+function closeCannedResponseModal() {
+  const modal = document.getElementById('canned-response-modal');
+  if (modal) modal.classList.add('hidden');
+  editingCannedItem = null;
+}
+
+async function openCannedManagerModal() {
+  const modal = document.getElementById('canned-manager-modal');
+  const searchInput = document.getElementById('canned-manager-search');
+  if (!modal) return;
+
+  if (searchInput) searchInput.value = '';
+  modal.classList.remove('hidden');
+  renderCannedManagerList('');
+
+  const accId = getActiveAccountIdForCanned();
+  if (accId) {
+    await fetchCannedResponses(accId, true);
+    renderCannedManagerList(searchInput ? searchInput.value : '');
+  }
+}
+
+function closeCannedManagerModal() {
+  const modal = document.getElementById('canned-manager-modal');
+  if (modal) modal.classList.add('hidden');
+}
+
+function renderCannedManagerList(filterQuery = '') {
+  const listEl = document.getElementById('canned-manager-list');
+  if (!listEl) return;
+
+  const q = normalizeSearchString(filterQuery);
+  const items = !q
+    ? cannedResponsesCache
+    : cannedResponsesCache.filter(item =>
+        normalizeSearchString(item.short_code).includes(q) ||
+        normalizeSearchString(item.content).includes(q)
+      );
+
+  if (items.length === 0) {
+    listEl.innerHTML = `
+      <div style="text-align:center; padding: 28px 14px; color: var(--text-secondary); font-size: 12px; line-height: 1.5;">
+        ${q
+          ? `Nenhuma mensagem rápida encontrada para "${escapeHtml(filterQuery)}".`
+          : 'Nenhuma mensagem rápida cadastrada ainda.<br>Clique em <strong>+ Nova</strong> ou salve qualquer mensagem enviada.'}
+      </div>
+    `;
+    return;
+  }
+
+  listEl.innerHTML = items.map(item => `
+    <div class="canned-manager-item" data-id="${item.id}">
+      <div class="canned-manager-item-body">
+        <span class="canned-code-badge">/${escapeHtml(item.short_code)}</span>
+        <span class="canned-preview-text">${escapeHtml(item.content)}</span>
+      </div>
+      <div class="canned-manager-actions">
+        <button type="button" class="btn-canned-row-action btn-canned-edit" data-id="${item.id}" title="Editar">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
+        </button>
+        <button type="button" class="btn-canned-row-action danger btn-canned-delete" data-id="${item.id}" title="Excluir">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+        </button>
+      </div>
+    </div>
+  `).join('');
+
+  listEl.querySelectorAll('.btn-canned-edit').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-id');
+      const target = cannedResponsesCache.find(c => String(c.id) === String(id));
+      if (target) openCannedResponseModal({ editingItem: target });
+    });
+  });
+
+  listEl.querySelectorAll('.btn-canned-delete').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-id');
+      const target = cannedResponsesCache.find(c => String(c.id) === String(id));
+      if (!target) return;
+      const ok = await showStyledConfirmModal({
+        title: 'Excluir Mensagem Rápida',
+        questionHtml: `Deseja remover o atalho <strong class="resolve-modal-highlight">/${escapeHtml(target.short_code)}</strong>?`,
+        hint: 'Ele deixará de aparecer ao digitar / no editor.',
+        confirmText: 'Excluir',
+        mode: 'danger'
+      });
+      if (!ok) return;
+
+      const accId = getActiveAccountIdForCanned();
+      if (!accId) return;
+      try {
+        await chatwootFetch(`/api/v1/accounts/${accId}/canned_responses/${target.id}`, {
+          method: 'DELETE'
+        });
+        cannedResponsesCache = cannedResponsesCache.filter(c => String(c.id) !== String(target.id));
+        saveCachedCannedResponses(accId, cannedResponsesCache);
+        const searchEl = document.getElementById('canned-manager-search');
+        renderCannedManagerList(searchEl ? searchEl.value : '');
+        showToast(`Atalho "/${target.short_code}" removido!`, 'success');
+      } catch (err) {
+        showToast(`Erro ao remover: ${err.message || 'falha na API'}`, 'error');
+      }
+    });
+  });
+}
+
+function setupCannedResponsesHandlers() {
+  const btnManageInline = document.getElementById('btn-canned-manage-inline');
+  if (btnManageInline) {
+    btnManageInline.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      hideCannedPicker();
+      openCannedManagerModal();
+    });
+  }
+
+  const btnOpenManagerSettings = document.getElementById('btn-open-canned-manager');
+  if (btnOpenManagerSettings) {
+    btnOpenManagerSettings.addEventListener('click', () => openCannedManagerModal());
+  }
+
+  const modal = document.getElementById('canned-response-modal');
+  const btnClose = document.getElementById('btn-canned-modal-close');
+  const btnCancel = document.getElementById('btn-canned-modal-cancel');
+  const btnSave = document.getElementById('btn-canned-modal-save');
+  const shortInput = document.getElementById('canned-shortcode-input');
+  const contentInput = document.getElementById('canned-content-input');
+  const errEl = document.getElementById('canned-modal-error');
+
+  if (btnClose) btnClose.addEventListener('click', closeCannedResponseModal);
+  if (btnCancel) btnCancel.addEventListener('click', closeCannedResponseModal);
+  if (modal) {
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closeCannedResponseModal();
+    });
+  }
+
+  // Variable chips inside save modal
+  document.querySelectorAll('.canned-var-chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      if (!contentInput) return;
+      const token = chip.getAttribute('data-var') || '';
+      const start = contentInput.selectionStart ?? contentInput.value.length;
+      const end = contentInput.selectionEnd ?? contentInput.value.length;
+      contentInput.value = contentInput.value.slice(0, start) + token + contentInput.value.slice(end);
+      const nextPos = start + token.length;
+      contentInput.setSelectionRange(nextPos, nextPos);
+      contentInput.focus();
+    });
+  });
+
+  if (btnSave) {
+    btnSave.addEventListener('click', async () => {
+      if (!shortInput || !contentInput) return;
+      const accId = getActiveAccountIdForCanned();
+      if (!accId) {
+        showToast('Conta Chatwoot não configurada.', 'error');
+        return;
+      }
+
+      const shortCode = shortInput.value.trim().replace(/^\/+/, '').replace(/\s+/g, '_');
+      const content = contentInput.value.trim();
+
+      const showModalErr = (msg) => {
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.classList.remove('hidden');
+        }
+      };
+
+      if (shortCode.length < 2) {
+        showModalErr('Informe um atalho com pelo menos 2 caracteres (ex: boasvindas).');
+        return;
+      }
+      if (!content) {
+        showModalErr('Digite o texto da mensagem rápida.');
+        return;
+      }
+
+      const duplicate = cannedResponsesCache.find(c =>
+        c.short_code.toLowerCase() === shortCode.toLowerCase() &&
+        (!editingCannedItem || String(c.id) !== String(editingCannedItem.id))
+      );
+      if (duplicate) {
+        showModalErr(`Já existe uma mensagem rápida com o atalho "/${shortCode}".`);
+        return;
+      }
+
+      if (errEl) errEl.classList.add('hidden');
+      const origLabel = btnSave.textContent;
+      btnSave.disabled = true;
+      btnSave.textContent = 'Salvando...';
+
+      try {
+        let saved;
+        if (editingCannedItem) {
+          saved = await chatwootFetch(`/api/v1/accounts/${accId}/canned_responses/${editingCannedItem.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ short_code: shortCode, content })
+          });
+        } else {
+          saved = await chatwootFetch(`/api/v1/accounts/${accId}/canned_responses`, {
+            method: 'POST',
+            body: JSON.stringify({ short_code: shortCode, content })
+          });
+        }
+
+        const itemData = saved && saved.payload ? saved.payload : saved;
+        const normalizedItem = {
+          id: itemData?.id || Date.now(),
+          short_code: String(itemData?.short_code || shortCode).trim(),
+          content: String(itemData?.content || content)
+        };
+
+        const idx = cannedResponsesCache.findIndex(c => String(c.id) === String(normalizedItem.id));
+        if (idx >= 0) {
+          cannedResponsesCache[idx] = normalizedItem;
+        } else {
+          cannedResponsesCache.unshift(normalizedItem);
+        }
+        cannedCacheAccountId = String(accId);
+        saveCachedCannedResponses(accId, cannedResponsesCache);
+
+        const wasEditing = Boolean(editingCannedItem);
+        closeCannedResponseModal();
+        showToast(
+          wasEditing
+            ? `Atalho "/${normalizedItem.short_code}" atualizado!`
+            : `Mensagem salva como "/${normalizedItem.short_code}"!`,
+          'success'
+        );
+
+        const managerModal = document.getElementById('canned-manager-modal');
+        if (managerModal && !managerModal.classList.contains('hidden')) {
+          const searchEl = document.getElementById('canned-manager-search');
+          renderCannedManagerList(searchEl ? searchEl.value : '');
+        }
+      } catch (err) {
+        showModalErr(err.message || 'Não foi possível salvar a mensagem rápida no Chatwoot.');
+      } finally {
+        btnSave.disabled = false;
+        btnSave.textContent = origLabel;
+      }
+    });
+  }
+
+  // Manager modal controls
+  const managerModal = document.getElementById('canned-manager-modal');
+  const btnManagerClose = document.getElementById('btn-canned-manager-close');
+  const btnManagerNew = document.getElementById('btn-canned-manager-new');
+  const managerSearch = document.getElementById('canned-manager-search');
+
+  if (btnManagerClose) btnManagerClose.addEventListener('click', closeCannedManagerModal);
+  if (managerModal) {
+    managerModal.addEventListener('click', (e) => {
+      if (e.target === managerModal) closeCannedManagerModal();
+    });
+  }
+  if (btnManagerNew) {
+    btnManagerNew.addEventListener('click', () => openCannedResponseModal());
+  }
+  if (managerSearch) {
+    managerSearch.addEventListener('input', () => renderCannedManagerList(managerSearch.value));
+  }
+
+  // Dismiss "/" picker on outside click
+  document.addEventListener('click', (e) => {
+    if (elements.cannedPicker && !elements.cannedPicker.classList.contains('hidden')) {
+      if (!e.target.closest('#canned-picker') && !e.target.closest('#chat-reply-input')) {
+        hideCannedPicker();
+      }
+    }
+  });
 }
 
 // WHATSAPP-STYLE CONTACT INFO MODAL & PHOTO LIGHTBOX
