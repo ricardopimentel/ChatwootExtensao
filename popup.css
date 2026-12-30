@@ -33,9 +33,16 @@ html, body {
   max-height: 600px;
 }
 
+html.standalone-app-mode,
+html.chat-window-mode,
+html.side-panel-mode,
 body.standalone-app-mode,
-body.chat-window-mode {
+body.chat-window-mode,
+body.side-panel-mode {
   max-height: none !important;
+  max-width: none !important;
+  height: 100% !important;
+  width: 100% !important;
 }
 
 body {
@@ -3782,6 +3789,28 @@ body.standalone-app-mode #btn-app-popout {
   display: none !important;
 }
 
+body.side-panel-mode {
+  width: 100% !important;
+  height: 100vh !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  min-height: 100vh !important;
+  max-height: none !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+body.side-panel-mode .app-container {
+  width: 100% !important;
+  height: 100% !important;
+  border-radius: 0 !important;
+}
+
+body.side-panel-mode #btn-app-sidepanel {
+  display: none !important;
+}
+
 body.chat-window-mode {
   width: 100vw !important;
   height: 100vh !important;
@@ -4463,12 +4492,14 @@ body.chat-window-mode #btn-reminder-back-to-chat {
   width: 44px;
 }
 
-/* Standalone full-app window mode: keep footer text, hide resize grip handle */
-body.standalone-app-mode .footer-resize-grip {
+/* Standalone full-app window & Side Panel mode: keep footer text, hide resize grip handle */
+body.standalone-app-mode .footer-resize-grip,
+body.side-panel-mode .footer-resize-grip {
   display: none !important;
 }
 
-body.standalone-app-mode .app-footer-bar {
+body.standalone-app-mode .app-footer-bar,
+body.side-panel-mode .app-footer-bar {
   cursor: default !important;
   height: 24px;
   min-height: 24px;

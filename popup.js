@@ -233,6 +233,7 @@ const elements = {
   btnChatBack: document.getElementById('btn-chat-back'),
   btnChatPopout: document.getElementById('btn-chat-popout'),
   btnAppPopout: document.getElementById('btn-app-popout'),
+  btnAppSidePanel: document.getElementById('btn-app-sidepanel'),
   chatHeaderAvatar: document.getElementById('chat-header-avatar'),
   chatHeaderName: document.getElementById('chat-header-name'),
   chatHeaderMeta: document.getElementById('chat-header-meta'),
@@ -293,16 +294,23 @@ const elements = {
 // INITIALIZATION
 document.addEventListener('DOMContentLoaded', async () => {
   try {
-    // Detect if running in standalone full-app window mode or separate chat mode
+    // Detect if running in standalone full-app window mode, side panel mode, or separate chat mode
     const urlParams = new URLSearchParams(window.location.search);
     const isStandaloneApp = urlParams.get('mode') === 'standaloneApp';
+    const isSidePanelMode = urlParams.get('mode') === 'sidePanel';
     if (isStandaloneApp) {
+      document.documentElement.classList.add('standalone-app-mode');
       document.body.classList.add('standalone-app-mode');
+    }
+    if (isSidePanelMode) {
+      document.documentElement.classList.add('side-panel-mode');
+      document.body.classList.add('side-panel-mode');
     }
 
     const paramConvId = urlParams.get('convId');
     if (paramConvId) {
       isChatWindowMode = true;
+      document.documentElement.classList.add('chat-window-mode');
       document.body.classList.add('chat-window-mode');
       const contactName = urlParams.get('contactName') || 'Cliente';
       document.title = `${contactName} - Chatwoot`;
@@ -330,6 +338,65 @@ document.addEventListener('DOMContentLoaded', async () => {
           delete winMap[String(paramConvId)];
           chrome.storage.local.set({ openConversationWindows: winMap });
         });
+      });
+    }
+
+    // Cache current browser windowId so chrome.sidePanel.open() runs synchronously inside the click gesture
+    let cachedCurrentWindowId = null;
+    if (chrome.windows && chrome.windows.getCurrent) {
+      chrome.windows.getCurrent((win) => {
+        if (!chrome.runtime.lastError && win && win.id) {
+          cachedCurrentWindowId = win.id;
+        }
+      });
+    }
+
+    // Persist resized window dimensions in standaloneApp or chatWindow mode so reopening keeps user height
+    if (isStandaloneApp || paramConvId) {
+      const storageKey = isStandaloneApp ? 'standaloneWindowBounds' : 'chatWindowBounds';
+      let resizeSaveTimer = null;
+      window.addEventListener('resize', () => {
+        clearTimeout(resizeSaveTimer);
+        resizeSaveTimer = setTimeout(() => {
+          const w = window.outerWidth;
+          const h = window.outerHeight;
+          if (w >= 340 && h >= 420) {
+            chrome.storage.local.set({ [storageKey]: { width: w, height: h } });
+          }
+        }, 300);
+      });
+    }
+
+    if (elements.btnAppSidePanel) {
+      elements.btnAppSidePanel.addEventListener('click', () => {
+        if (!chrome.sidePanel || !chrome.sidePanel.open) {
+          showToast('Painel Lateral não suportado nesta versão do navegador.', 'warning');
+          return;
+        }
+        if (cachedCurrentWindowId) {
+          chrome.sidePanel.open({ windowId: cachedCurrentWindowId })
+            .then(() => {
+              if (!isStandaloneApp && !isSidePanelMode) {
+                window.close();
+              }
+            })
+            .catch((err) => {
+              console.error('Error opening side panel:', err);
+              showToast('Não foi possível abrir o Painel Lateral.', 'error');
+            });
+        } else {
+          chrome.windows.getCurrent((win) => {
+            if (win && win.id) {
+              chrome.sidePanel.open({ windowId: win.id })
+                .then(() => {
+                  if (!isStandaloneApp && !isSidePanelMode) {
+                    window.close();
+                  }
+                })
+                .catch(() => showToast('Não foi possível abrir o Painel Lateral.', 'error'));
+            }
+          });
+        }
       });
     }
 
@@ -388,13 +455,24 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
 
-    // Drag to Resize Extension Popup Height Handler
+    // Drag to Resize Extension Popup Height Handler (applies ONLY to browser action popup, never to standalone/chat/sidePanel)
     function initPopupResizeHandler() {
+      const isFullHeightMode =
+        document.body.classList.contains('standalone-app-mode') ||
+        document.body.classList.contains('chat-window-mode') ||
+        document.body.classList.contains('side-panel-mode');
+
+      if (isFullHeightMode) {
+        document.body.style.height = '';
+        document.documentElement.style.height = '';
+        return;
+      }
+
       const footer = document.getElementById('app-footer-bar');
       if (!footer) return;
 
-      const isWindowMode = document.body.classList.contains('standalone-app-mode') || document.body.classList.contains('chat-window-mode');
-      const maxAllowedHeight = isWindowMode ? Math.min(950, (window.screen?.availHeight || 900) - 60) : 600;
+      // Chrome's toolbar action popup engine enforces a hard 600px maximum height
+      const maxAllowedHeight = 600;
 
       chrome.storage.local.get(['popupCustomHeight'], (res) => {
         if (res && res.popupCustomHeight) {
@@ -413,8 +491,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       footer.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
-        const currentIsWindowMode = document.body.classList.contains('standalone-app-mode') || document.body.classList.contains('chat-window-mode');
-        if (currentIsWindowMode) return;
+        const currentIsFullHeightMode =
+          document.body.classList.contains('standalone-app-mode') ||
+          document.body.classList.contains('chat-window-mode') ||
+          document.body.classList.contains('side-panel-mode');
+        if (currentIsFullHeightMode) return;
         e.preventDefault();
 
         isDragging = true;
@@ -1845,6 +1926,11 @@ function populateSettingsUI() {
   if (autoTranscriptCheck && config.autoTranscriptEmail !== undefined) {
     autoTranscriptCheck.checked = config.autoTranscriptEmail;
   }
+
+  const openSidePanelCheck = document.getElementById('settings-open-side-panel');
+  if (openSidePanelCheck) {
+    openSidePanelCheck.checked = Boolean(config.openInSidePanel);
+  }
 }
 
 // STORAGE & SETTINGS LOAD
@@ -1883,6 +1969,24 @@ function setupSettingsHandlers() {
     });
   }
 
+  const openSidePanelCheckInstant = document.getElementById('settings-open-side-panel');
+  if (openSidePanelCheckInstant) {
+    openSidePanelCheckInstant.addEventListener('change', async () => {
+      config.openInSidePanel = openSidePanelCheckInstant.checked;
+      if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+        chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: config.openInSidePanel }).catch(() => {});
+      }
+      await saveSettingsToStorage(config);
+      chrome.runtime.sendMessage({ action: 'settingsChanged' }).catch(() => {});
+      showToast(
+        config.openInSidePanel
+          ? 'Extensão configurada para abrir no Painel Lateral (altura total).'
+          : 'Extensão configurada para abrir no popup padrão.',
+        'success'
+      );
+    });
+  }
+
   // Settings form submit
   elements.settingsForm.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1902,6 +2006,14 @@ function setupSettingsHandlers() {
     const autoTranscriptCheck = document.getElementById('settings-auto-transcript-email');
     if (autoTranscriptCheck) {
       config.autoTranscriptEmail = autoTranscriptCheck.checked;
+    }
+
+    const openSidePanelCheck = document.getElementById('settings-open-side-panel');
+    if (openSidePanelCheck) {
+      config.openInSidePanel = openSidePanelCheck.checked;
+      if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+        chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: config.openInSidePanel }).catch(() => {});
+      }
     }
 
     if (elements.settingsGeminiKey) {
@@ -5964,112 +6076,156 @@ function openConversationChat(conversationId, contactName, accountId, inboxId, t
   }, 4000);
 }
 
+/**
+ * Brings a Chrome window to focus WITHOUT shrinking/un-maximizing or un-snapping it.
+ * Only sets `state: 'normal'` if the window is currently minimized.
+ */
+function focusWindowPreservingState(windowId, knownState = null, callback = null) {
+  if (!windowId) return;
+
+  const applyUpdate = (currentState) => {
+    const updateInfo = currentState === 'minimized'
+      ? { state: 'normal', focused: true }
+      : { focused: true };
+    chrome.windows.update(windowId, updateInfo, (updated) => {
+      if (chrome.runtime.lastError) {}
+      if (callback) callback(updated);
+    });
+  };
+
+  if (knownState !== null) {
+    applyUpdate(knownState);
+    return;
+  }
+
+  chrome.windows.get(windowId, (win) => {
+    if (chrome.runtime.lastError || !win) return;
+    applyUpdate(win.state);
+  });
+}
+
 function openAppInWindow() {
   chrome.tabs.query({}, (tabs) => {
     const existing = tabs.find(t => t.url && t.url.includes('mode=standaloneApp'));
     if (existing) {
-      chrome.windows.update(existing.windowId, { focused: true });
+      focusWindowPreservingState(existing.windowId);
       chrome.tabs.update(existing.id, { active: true });
-      window.close();
-    } else {
-      chrome.windows.create({
-        url: chrome.runtime.getURL('popup.html?mode=standaloneApp'),
-        type: 'popup',
-        width: 420,
-        height: 600,
-        focused: true
-      }, () => {
+      if (!document.body.classList.contains('side-panel-mode')) {
         window.close();
+      }
+    } else {
+      chrome.storage.local.get(['standaloneWindowBounds'], (res) => {
+        const saved = res && res.standaloneWindowBounds ? res.standaloneWindowBounds : null;
+        const availW = (window.screen && window.screen.availWidth) || 1920;
+        const availH = (window.screen && window.screen.availHeight) || 1080;
+        const winWidth = saved && saved.width ? Math.min(availW, Math.max(380, Math.round(saved.width))) : 420;
+        const winHeight = saved && saved.height ? Math.min(availH, Math.max(520, Math.round(saved.height))) : 680;
+
+        chrome.windows.create({
+          url: chrome.runtime.getURL('popup.html?mode=standaloneApp'),
+          type: 'popup',
+          width: winWidth,
+          height: winHeight,
+          focused: true
+        }, () => {
+          if (!document.body.classList.contains('side-panel-mode')) {
+            window.close();
+          }
+        });
       });
     }
   });
 }
 
 function createSideBySideConversationWindow(url, callback) {
-  const winWidth = 380;
-  const winHeight = 560;
   const gap = 12;
 
-  chrome.windows.getAll({ populate: true }, (windows) => {
-    // Find all popup windows containing convId or popup.html
-    const convWindows = windows.filter(w => 
-      w.type === 'popup' && w.tabs && w.tabs.some(t => t.url && (t.url.includes('convId=') || t.url.includes('popup.html')))
-    );
+  chrome.storage.local.get(['chatWindowBounds'], (boundsRes) => {
+    const saved = boundsRes && boundsRes.chatWindowBounds ? boundsRes.chatWindowBounds : null;
+    const screenWidth = (typeof window !== 'undefined' && window.screen && window.screen.availWidth)
+      ? window.screen.availWidth
+      : 1920;
+    const screenHeight = (typeof window !== 'undefined' && window.screen && window.screen.availHeight)
+      ? window.screen.availHeight
+      : 1080;
 
-    let targetLeft = undefined;
-    let targetTop = undefined;
+    const winWidth = saved && saved.width ? Math.min(screenWidth, Math.max(340, Math.round(saved.width))) : 380;
+    const winHeight = saved && saved.height ? Math.min(screenHeight, Math.max(460, Math.round(saved.height))) : 560;
 
-    if (convWindows.length > 0) {
-      // Find the rightmost open window
-      const rightmost = convWindows.reduce((max, w) => ((w.left || 0) > (max.left || 0) ? w : max), convWindows[0]);
-      
-      const screenWidth = (typeof window !== 'undefined' && window.screen && window.screen.availWidth) 
-        ? window.screen.availWidth 
-        : 1920;
-      const screenHeight = (typeof window !== 'undefined' && window.screen && window.screen.availHeight) 
-        ? window.screen.availHeight 
-        : 1080;
+    chrome.windows.getAll({ populate: true }, (windows) => {
+      // All extension popup windows (used only to position the new window beside them without overlapping)
+      const allExtensionPopupWindows = windows.filter(w =>
+        w.type === 'popup' && w.tabs && w.tabs.some(t => t.url && (t.url.includes('convId=') || t.url.includes('popup.html')))
+      );
+      // Only conversation windows (NEVER touch the main standaloneApp window's state/size!)
+      const convOnlyWindows = windows.filter(w =>
+        w.type === 'popup' && w.tabs && w.tabs.some(t => t.url && t.url.includes('convId='))
+      );
 
-      let nextLeft = (rightmost.left !== undefined ? rightmost.left : 100) + (rightmost.width || winWidth) + gap;
-      let nextTop = rightmost.top !== undefined ? rightmost.top : 80;
+      let targetLeft = undefined;
+      let targetTop = undefined;
 
-      // If next window would spill past the right edge of screen, wrap to start with top offset
-      if (nextLeft + winWidth > screenWidth) {
-        const leftmost = convWindows.reduce((min, w) => ((w.left || 0) < (min.left || 0) ? w : min), convWindows[0]);
-        nextLeft = Math.max(10, (leftmost.left !== undefined ? leftmost.left : 50) + 30);
-        nextTop = nextTop + 40;
-        if (nextTop + winHeight > screenHeight) {
-          nextTop = 60;
-        }
-      }
+      if (allExtensionPopupWindows.length > 0) {
+        const rightmost = allExtensionPopupWindows.reduce((max, w) => ((w.left || 0) > (max.left || 0) ? w : max), allExtensionPopupWindows[0]);
 
-      targetLeft = Math.round(nextLeft);
-      targetTop = Math.round(nextTop);
-    }
+        let nextLeft = (rightmost.left !== undefined ? rightmost.left : 100) + (rightmost.width || winWidth) + gap;
+        let nextTop = rightmost.top !== undefined ? rightmost.top : 80;
 
-    // Un-minimize / restore all existing conversation windows FIRST
-    convWindows.forEach(w => {
-      if (w && w.id) {
-        chrome.windows.update(w.id, { state: 'normal' }, () => {
-          if (chrome.runtime.lastError) {}
-        });
-      }
-    });
-
-    const createOptions = {
-      url: url,
-      type: 'popup',
-      width: winWidth,
-      height: winHeight,
-      focused: true
-    };
-
-    if (targetLeft !== undefined && targetTop !== undefined) {
-      createOptions.left = targetLeft;
-      createOptions.top = targetTop;
-    }
-
-    chrome.windows.create(createOptions, (newWin) => {
-      // Restore and bring ALL conversation windows back to front after Chrome finishes closing action popup
-      const restoreAllConvWindows = () => {
-        convWindows.forEach(w => {
-          if (w && w.id && newWin && w.id !== newWin.id) {
-            chrome.windows.update(w.id, { state: 'normal', focused: true }, () => {
-              if (chrome.runtime.lastError) {}
-            });
+        if (nextLeft + winWidth > screenWidth) {
+          const leftmost = allExtensionPopupWindows.reduce((min, w) => ((w.left || 0) < (min.left || 0) ? w : min), allExtensionPopupWindows[0]);
+          nextLeft = Math.max(10, (leftmost.left !== undefined ? leftmost.left : 50) + 30);
+          nextTop = nextTop + 40;
+          if (nextTop + winHeight > screenHeight) {
+            nextTop = Math.max(0, screenHeight - winHeight);
           }
-        });
-        if (newWin && newWin.id) {
-          chrome.windows.update(newWin.id, { state: 'normal', focused: true }, () => {
+        }
+
+        targetLeft = Math.round(nextLeft);
+        targetTop = Math.round(Math.max(0, Math.min(nextTop, Math.max(0, screenHeight - winHeight))));
+      }
+
+      // Un-minimize ONLY genuinely minimized conversation windows (never reset maximized/stretched windows!)
+      convOnlyWindows.forEach(w => {
+        if (w && w.id && w.state === 'minimized') {
+          chrome.windows.update(w.id, { state: 'normal' }, () => {
             if (chrome.runtime.lastError) {}
           });
         }
+      });
+
+      const createOptions = {
+        url: url,
+        type: 'popup',
+        width: winWidth,
+        height: winHeight,
+        focused: true
       };
 
-      setTimeout(restoreAllConvWindows, 250);
-      setTimeout(restoreAllConvWindows, 600);
+      if (targetLeft !== undefined && targetTop !== undefined) {
+        createOptions.left = targetLeft;
+        createOptions.top = targetTop;
+      }
 
-      if (callback) callback(newWin);
+      chrome.windows.create(createOptions, (newWin) => {
+        // Bring conversation windows to front WITHOUT ever passing state:'normal' on non-minimized windows
+        const bringToFrontPreservingSizes = () => {
+          convOnlyWindows.forEach(w => {
+            if (w && w.id && newWin && w.id !== newWin.id) {
+              focusWindowPreservingState(w.id, w.state === 'minimized' ? 'minimized' : 'normal');
+            }
+          });
+          if (newWin && newWin.id) {
+            chrome.windows.update(newWin.id, { focused: true }, () => {
+              if (chrome.runtime.lastError) {}
+            });
+          }
+        };
+
+        setTimeout(bringToFrontPreservingSizes, 250);
+        setTimeout(bringToFrontPreservingSizes, 600);
+
+        if (callback) callback(newWin);
+      });
     });
   });
 }
@@ -6127,7 +6283,7 @@ function openConversationInWindow(conversationId, contactName, accountId, inboxI
       chrome.windows.get(winInfo.windowId, (existingWin) => {
         if (!chrome.runtime.lastError && existingWin) {
           chrome.tabs.update(winInfo.tabId, { active: true }).catch(() => {});
-          chrome.windows.update(winInfo.windowId, { state: 'normal', focused: true }).catch(() => {});
+          focusWindowPreservingState(winInfo.windowId, existingWin.state);
           if (targetMsgId) {
             chrome.tabs.sendMessage(winInfo.tabId, { action: 'focusTargetMessage', messageId: targetMsgId }).catch(() => {});
           }
@@ -6152,7 +6308,7 @@ function openConversationInWindow(conversationId, contactName, accountId, inboxI
 
         if (existingTab) {
           chrome.tabs.update(existingTab.id, { active: true }).catch(() => {});
-          chrome.windows.update(existingTab.windowId, { state: 'normal', focused: true }).catch(() => {});
+          focusWindowPreservingState(existingTab.windowId);
           if (targetMsgId) {
             chrome.tabs.sendMessage(existingTab.id, { action: 'focusTargetMessage', messageId: targetMsgId }).catch(() => {});
           }

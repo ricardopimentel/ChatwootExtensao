@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chatwoot Helper",
-  "version": "4.1.6",
+  "version": "4.1.7",
   "description": "Gerenciador avançado para Chatwoot: lembretes de conversas, envio de mensagens em massa via CSV, janelas flutuantes e relatórios.",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -10,8 +10,12 @@
     "storage",
     "notifications",
     "alarms",
-    "downloads"
+    "downloads",
+    "sidePanel"
   ],
+  "side_panel": {
+    "default_path": "popup.html?mode=sidePanel"
+  },
   "host_permissions": [
     "*://*/*"
   ],
